@@ -843,7 +843,7 @@ def _execute_query(page, question, output_file=None, output_format="json"):
     return result
 
 
-def query_chatgpt(question, output_file=None, output_format="json", browser_profile=None):
+def query_chatgpt(question, output_file=None, output_format="json", browser_profile=None, cdp_port=None):
     """
     向 ChatGPT 提问并获取回答（CLI 入口，管理连接 + 调用 _execute_query）
 
@@ -852,27 +852,30 @@ def query_chatgpt(question, output_file=None, output_format="json", browser_prof
         output_file: 输出文件路径（可选）
         output_format: 输出格式 (json/markdown/raw)
         browser_profile: 浏览器 profile 名称（可选）
+        cdp_port: CDP 端口号（可选；指定时直连该端口，优先于 browser_profile）
     """
     playwright = None
 
     try:
         # 1) 连接到 Chrome
         print("DEBUG: 连接到 Chrome", file=sys.stderr)
-        if browser_profile:
+        if cdp_port:
+            print(f"DEBUG: 直连 CDP 端口: {cdp_port}", file=sys.stderr)
+        elif browser_profile:
             print(f"DEBUG: 使用 browser profile: {browser_profile}", file=sys.stderr)
-        playwright, browser, context = connect_to_chrome(profile_name=browser_profile)
+        playwright, browser, context = connect_to_chrome(port=cdp_port, profile_name=browser_profile)
 
         # 2) 始终创建新 tab（避免复用旧页面导致 ChatGPT 上下文污染）。
         # ChatGPT occasionally lands on a blank "请稍候..." interstitial where
         # reloads do not recover the composer. Retry only that class of failure
         # with a fresh tab so normal script errors still surface immediately.
-        cdp_port = get_cdp_port_from_profile(browser_profile) if browser_profile else None
+        tab_port = cdp_port or (get_cdp_port_from_profile(browser_profile) if browser_profile else None)
         max_attempts = max(1, int(os.environ.get("CHATGPT_QUERY_ATTEMPTS", "3")))
         result = None
         last_error = None
         for query_attempt in range(1, max_attempts + 1):
             print(f"DEBUG: 创建新 tab (query attempt {query_attempt}/{max_attempts})", file=sys.stderr)
-            page = open_new_tab(context, port=cdp_port)
+            page = open_new_tab(context, port=tab_port)
 
             try:
                 # 3-9) 执行查询
@@ -934,10 +937,11 @@ if __name__ == "__main__":
         output_file = data.get("output", "")
         output_format = data.get("format", "json")
         browser_profile = data.get("browser_profile", None)
+        cdp_port = data.get("cdp_port", None)
     except:
         json_error("invalid JSON input")
 
     if not question:
         json_error("question is required")
 
-    query_chatgpt(question, output_file if output_file else None, output_format, browser_profile)
+    query_chatgpt(question, output_file if output_file else None, output_format, browser_profile, cdp_port)
