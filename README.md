@@ -22,7 +22,7 @@ chatgpt-browser/
 
 ```bash
 cd /Users/yuzhijian/.openclaw/skills
-git clone https://github.com/libin257/chatgpt-browser.git
+git clone https://github.com/yzjg/chatgpt-browser.git
 ```
 
 ## 用法
