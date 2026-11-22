@@ -21,7 +21,7 @@ chatgpt-browser/
 安装位置（与课程后续章节的引用路径保持一致）：
 
 ```bash
-cd /root/.openclaw/skills
+cd /Users/yuzhijian/.openclaw/skills
 git clone https://github.com/libin257/chatgpt-browser.git
 ```
 
@@ -49,7 +49,7 @@ git clone https://github.com/libin257/chatgpt-browser.git
 
 ```bash
 echo '{"question":"什么是 SEO？用两句话回答","format":"markdown","cdp_port":9224}' \
-  | python3 /root/.openclaw/skills/chatgpt-browser/query.py
+  | python3 /Users/yuzhijian/.openclaw/skills/chatgpt-browser/query.py
 ```
 
 成功时 stdout 返回：

@@ -1,40 +1,389 @@
 #!/usr/bin/env python3
 """
-ChatGPT Query Tool - 使用 Playwright
+ChatGPT Query Tool - 通过常驻 Chrome（CDP）操作已登录的 chatgpt.com 网页端
+
+用法（stdin 或第一个参数传 JSON；传 "-" 或不传参数时读 stdin）：
+  {"question": "...", "cdp_port": 9222}
+可选字段：output（绝对路径）、format（json/markdown/raw，默认 json）、
+  attempts（默认 3，也可用环境变量 CHATGPT_QUERY_ATTEMPTS）、max_wait（等回答的秒数，默认 2400）、
+  browser_profile（旧版遗留，传了 cdp_port 时不用）
+
+并发：多个进程可同时调用。"开页→输入→提交"这一段用跨进程文件锁串行（同一个 Chrome 端口上
+ChatGPT / Kimi / DeepSeek / Grok / Gemini 脚本共用一把锁，connect_cdp.cdp_input_lock），提交后释放锁，
+各自在自己的 tab 里并行等回答（后台 tab 照常输出，已实测）。
+
+每个进程只读写、只关闭自己开的那个 tab：
+  1) 新 tab 按 CDP targetId 认领（connect_cdp.open_new_tab），输入前、提交前、读回答前都核对还是这个 tab
+     （check_own_tab），结束时只关这个 tab（close_own_tab：page.close 不成功就按 targetId 走 /json/close，重试 3 次）；
+  2) 提交前必须是空白新对话（路径里没有 /c/、页面上没有任何消息）；输入框先清空再写，写完逐字核对
+     （实测 ChatGPT 会把没发出去 / 刚发出去的草稿恢复进新 tab 的输入框，必须清掉，否则会混进别的进程的提问）；
+  3) 提交后记下本 tab 的对话 id（/c/<uuid>），等回答期间和读回答前对话 id 必须没变，
+     页面里恰好一条提问且就是本进程发的那条，才取回答；
+  4) 被 SIGTERM / SIGHUP / Ctrl-C 打断时先按 targetId 关掉本 tab 再退出；被 kill -9 之类强杀、没来得及关的 tab
+     登记在 tmp/tabs/，下次运行时确认原进程已不在，再按 targetId 补关（只关仍停在 chatgpt.com 的那个）。
+
+完成判定（实测 2026-11-22）：停止按钮消失 + 回答下方出现 "Copy" 操作按钮（或回合状态 complete）+ 长度连续两次不变。
+  旧版认的 "Copy message" 是提问气泡上的按钮，回答还在生成时就有，会把没写完的回答当成完成，已弃用。
+
+重试：每次失败都关掉本次的 tab，退避（5s、10s、20s…封顶 60s）后开新 tab 从头再来，共 attempts 次。
+
+成功 stdout（单行 JSON）: {"answer": ..., "question": ..., "conversation": ..., ["output"]}
+失败 stdout: {"error": "真实原因"}，退出码 1。失败不产出任何替代内容，output 文件只在成功时写。
+账号额度用完（页面提示 reached our limit / too many requests 之类）时不重试，输出 {"error": ..., "code": "usage_limit"}；
+未登录时也不重试，输出 {"error": ..., "code": "not_logged_in"}。
 """
 import sys
 import json
 import time
 import os
+import re
+import signal
+import http.client
+import traceback
 from pathlib import Path
 
 # 添加 connect_cdp 路径
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 try:
-    from connect_cdp import connect_to_chrome, open_new_tab, get_cdp_port_from_profile
+    from connect_cdp import (connect_to_chrome, open_new_tab, get_cdp_port_from_profile,
+                             check_own_tab, close_own_tab, page_owner_id, cdp_input_lock)
 except ImportError:
     print(json.dumps({"error": "connect_cdp module not found"}))
-    sys.exit(0)
-
-
-def json_error(msg):
-    """输出 JSON 错误并退出"""
-    print(json.dumps({"error": msg}))
     sys.exit(1)
 
+CHATGPT_URL = "https://chatgpt.com/"
+TMP_DIR = Path(__file__).resolve().parent / "tmp"
+TAB_REG_DIR = TMP_DIR / "tabs"  # 本 Skill 开着的 tab 登记（进程被强杀时供下次补关）
+DEFAULT_MAX_WAIT = 2400
+SELECT_ALL = "ControlOrMeta+A"  # macOS 上 Control+A 不是全选（实测清不掉输入框）
+
+# 实测（2026-11-22，9222 上已登录、英文界面）：
+#   输入框 div.ProseMirror[contenteditable=true]（aria-label "Ask ChatGPT"），在 form[data-chatgpt-composer] 里；
+#   有字时才出现 button[aria-label="Send"]，生成中出现 button[aria-label="Stop"]；提交后 URL 变成 /c/<uuid>；
+#   提问是 [data-chatgpt-search-unit-key$=":user"]（气泡 div[data-user-message-bubble=true]），回答是
+#   [data-chatgpt-search-unit-key$=":assistant"]（innerText 开头带读屏标题 "ChatGPT said:"）；
+#   回答写完后，回答下面才出现一排操作按钮（Copy / 赞 / 踩 / Read aloud / Share / More actions），
+#   这排按钮不在回答节点里，而是和提问、回答并列挂在同一个 div[data-talvt-turn-state] 下，
+#   该节点的 data-talvt-turn-state 从 in_progress 变成 complete；提问气泡上的 "Copy message / Edit message"
+#   生成中就在，不能当完成标记。气泡显示时会去掉 ``` 围栏行（连同语言名）和行内代码的反引号。
+_JS_COMMON = r"""
+  const visible = e => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length));
+  const outer = sel => { const all = [...document.querySelectorAll(sel)]; return all.filter(e => !all.some(o => o !== e && o.contains(e))); };
+  const pick = (a, b) => { const x = outer(a); return x.length ? x : outer(b); };
+  const users = pick('[data-chatgpt-search-unit-key$=":user"]', '[data-message-author-role="user"]');
+  const assts = pick('[data-chatgpt-search-unit-key$=":assistant"]', '[data-message-author-role="assistant"]');
+  const strip = t => (t || '').replace(/^\s*(ChatGPT said:|ChatGPT 说[:：])\s*/, '');
+"""
+
+STATE_JS = "() => {" + _JS_COMMON + r"""
+  const last = assts[assts.length - 1];
+  let len = 0;
+  for (const a of assts) len += strip(a.innerText).trim().length;
+  const turnEl = last ? last.closest('[data-talvt-turn-state]') : null;
+  // 完成标记：文档顺序在最后一条回答之后、且不在任何提问 / 回答 / 代码块里的整条回答 Copy 按钮
+  // （排除提问气泡上的 "Copy message" 和代码块的复制按钮）。
+  let asstCopy = false;
+  if (last) {
+    asstCopy = [...document.querySelectorAll('button')].some(b => {
+      if (!(last.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+      if (b.closest('pre') || assts.some(a => a.contains(b)) || users.some(u => u.contains(b))) return false;
+      if (b.getAttribute('data-testid') === 'copy-turn-action-button') return true;
+      return /^(copy|copy response|copy reply|复制|复制回复)$/i.test((b.getAttribute('aria-label') || '').trim());
+    });
+  }
+  const stop = [...document.querySelectorAll('button')].some(b => {
+    if (!visible(b)) return false;
+    if (b.getAttribute('data-testid') === 'stop-button') return true;
+    const lab = (b.getAttribute('aria-label') || '').trim();
+    return /^(stop|停止)/i.test(lab) && !/dictat|voice|record|听写|语音|录音/i.test(lab);
+  });
+  return {
+    path: location.pathname,
+    users: users.length,
+    assistants: assts.length,
+    len,
+    head: last ? strip(last.innerText).trim().slice(0, 60) : '',
+    turnState: turnEl ? (turnEl.getAttribute('data-talvt-turn-state') || '') : '',
+    asstCopy,
+    stop,
+  };
+}"""
+
+ANSWER_JS = "() => {" + _JS_COMMON + r"""
+  return {path: location.pathname, users: users.length, texts: assts.map(a => strip(a.innerText).trim())};
+}"""
+
+BUBBLE_JS = "() => {" + _JS_COMMON + r"""
+  return users.map(u => {
+    const b = u.querySelector('[data-user-message-bubble="true"]') || u;
+    return {inner: b.innerText || '', content: b.textContent || ''};
+  });
+}"""
+
+LOGIN_JS = r"""() => {
+  const visible = e => !!(e && (e.offsetWidth || e.offsetHeight || e.getClientRects().length));
+  return [...document.querySelectorAll('[data-testid="login-button"], button, a')].filter(visible)
+    .some(e => e.getAttribute('data-testid') === 'login-button' || /^\s*(log ?in|登录)\s*$/i.test(e.innerText || ''));
+}"""
+
+# 额度用完的提示（只在失败路径上扫，且只扫短小的可见文字块，跳过提问、输入框、侧栏历史标题，避免误判）。
+# "Responses will use another model until your limit resets" 这类只是降级到别的模型，照常能答，不算额度用完。
+LIMIT_HARD_RE = (
+    r"you['’]ve (reached|hit) (our|the|your) .{0,40}limit"
+    r"|usage (cap|limit) (reached|exceeded)|reached .{0,20}usage cap"
+    r"|too many requests"
+    r"|limit resets? (at|after|in)"
+    r"|已达到.{0,20}(上限|限额)|(次数|额度)已?用完|请求过多"
+)
+LIMIT_SOFT_RE = r"another model|other model|其他模型|切换.{0,6}模型"
+LIMIT_ANSWER_RE = re.compile(
+    r"\s*(you['’]ve (reached|hit) (our|the|your) .{0,40}limit|too many requests in|已达到.{0,20}(上限|限额))", re.I)
+ERROR_ANSWER_RE = re.compile(
+    r"\s*(something went wrong|an error occurred|there was an error|network error|error in message stream"
+    r"|hmm\.*\s*something seems to have gone wrong|出错了|发生错误|网络错误)", re.I)
+# 回答区只有占位文字（只有 "ChatGPT" 标题、思考中、搜索中、"Thought for 12s" 之类）= 正文还没开始写。
+# 旧版曾在这个阶段把 "正在思考" 当成回答提前收尾（2026-08 trends / amyhunt classify 事故）。
+PLACEHOLDER_RE = re.compile(
+    r"\s*(chatgpt|thinking|reasoning|searching( the web)?|thought for [^\n]{0,20}"
+    r"|正在思考|思考中|正在生成|生成中|正在搜索|搜索中|已思考[^\n]{0,20})\s*[.…。]*\s*", re.I)
+
+LIMIT_JS = "(args) => {" + _JS_COMMON + r"""
+  const hard = new RegExp(args.hard, 'i');
+  const soft = new RegExp(args.soft, 'i');
+  const skip = e => e.closest('[data-chatgpt-search-unit-key$=":user"], [data-message-author-role="user"], '
+    + '[data-chatgpt-search-unit-key$=":assistant"], [data-message-author-role="assistant"], '
+    + '[contenteditable="true"], nav, aside, [role="navigation"]');
+  const hits = [], softs = [];
+  const check = t => {
+    t = (t || '').replace(/\s+/g, ' ').trim();
+    if (!t || t.length >= 300) return;
+    if (soft.test(t)) { if (softs.length < 3 && !softs.includes(t.slice(0, 200))) softs.push(t.slice(0, 200)); return; }
+    if (hard.test(t) && hits.length < 3) hits.push(t.slice(0, 200));
+  };
+  for (const a of assts) check(strip(a.innerText));  // 整条回答就是一句额度提示的情况
+  for (const e of document.querySelectorAll('div, span, p, h1, h2, h3, li')) {
+    if (e.childElementCount > 3 || !visible(e) || skip(e)) continue;
+    check(e.innerText);
+    if (hits.length >= 3) break;
+  }
+  return {hits, softs};
+}"""
+
+_PICK_EDITOR_JS = r"""
+  const _a = document.querySelectorAll('#prompt-textarea, textarea[name="prompt-textarea"], div.ProseMirror[contenteditable="true"]');
+  let el = null;
+  for (const e of _a) { if (e.isContentEditable) { el = e; break; } }
+  if (!el) { for (const e of _a) { if (e.offsetWidth > 0 && e.offsetHeight > 0) { el = e; break; } } }
+  el = el || _a[0];
+"""
+
+SEND_SELECTORS = (
+    'form[data-chatgpt-composer] button[aria-label="Send"]',
+    'form[data-chatgpt-composer] button[aria-label="Send prompt"]',
+    'button[data-testid="send-button"]',
+    '#composer-submit-button:not([aria-label^="Stop"])',
+    'form[data-chatgpt-composer] button[aria-label*="Send"]',
+    'form button[aria-label*="发送"]',
+)
+
+
+class UsageLimitError(RuntimeError):
+    """ChatGPT 账号额度用完：重试没有意义，直接失败并在输出里标 code=usage_limit。"""
+
+
+class NotLoggedInError(RuntimeError):
+    """常驻 Chrome 里的 ChatGPT 没登录：重试没有意义，直接失败并在输出里标 code=not_logged_in。"""
+
+
+def json_error(msg, code=None):
+    """输出 JSON 错误并退出"""
+    out = {"error": msg}
+    if code:
+        out["code"] = code
+    print(json.dumps(out, ensure_ascii=False), flush=True)
+    sys.exit(1)
+
+
+def log(msg):
+    print(f"DEBUG {time.strftime('%H:%M:%S')}: {msg}", file=sys.stderr, flush=True)
+
+
+def _debug_screenshot(page, prefix):
+    # 截图统一写入本 Skill 的 tmp/（禁止写 /tmp/，避免被系统定期清理导致排障丢失）
+    TMP_DIR.mkdir(parents=True, exist_ok=True)
+    path = str(TMP_DIR / f"{prefix}-{int(time.time() * 1000)}.png")
+    try:
+        page.screenshot(path=path, full_page=False, timeout=15000)
+        log(f"screenshot saved: {path}")
+    except Exception as exc:
+        log(f"screenshot failed: {exc}")
+    return path
+
+
+def _norm(text):
+    """只留字母、数字、汉字（核对输入框 / 提问气泡与提问是否一致用）。"""
+    return re.sub(r"[\W_]+", "", text or "")
+
+
+def _display_norm(text):
+    """提问气泡的显示形态：ChatGPT 渲染时去掉 ``` 围栏行（连同语言名），其余文字照原样。"""
+    return _norm(re.sub(r"^[ \t]*```[^\n]*$", "", text or "", flags=re.M))
+
+
+def _conv_id(path):
+    """本 tab 的对话 id：路径里 /c/ 后面的 UUID（如 /c/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx）。"""
+    m = re.search(r"/c/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", path or "", re.I)
+    return m.group(1) if m else ""
+
+
+# ---------------------------------------------------------------------------
+# tab 登记：信号中断时按 targetId 关；被强杀时留给下次运行补关
+# ---------------------------------------------------------------------------
+
+_ACTIVE_TABS = {}  # 本进程当前开着的 tab：targetId -> CDP 端口
+
+
+def _cdp_http(port, path, timeout=5):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        c.request("GET", path)
+        resp = c.getresponse()
+        return resp.status, resp.read().decode("utf-8", "replace")
+    finally:
+        c.close()
+
+
+def _reg_file(tid):
+    return TAB_REG_DIR / f"{tid}.json"
+
+
+def _register_tab(page, port):
+    tid = page_owner_id(page)
+    if not tid:
+        log("新 tab 没拿到 targetId，无法登记（不影响查询）")
+        return
+    _ACTIVE_TABS[tid] = port
+    try:
+        TAB_REG_DIR.mkdir(parents=True, exist_ok=True)
+        _reg_file(tid).write_text(json.dumps(
+            {"pid": os.getpid(), "port": port, "target_id": tid, "created": int(time.time())}))
+    except Exception as exc:
+        log(f"登记 tab 失败（不影响查询）: {exc}")
+
+
+def _unregister_tab(tid):
+    _ACTIVE_TABS.pop(tid, None)
+    try:
+        _reg_file(tid).unlink(missing_ok=True)
+    except Exception as exc:
+        log(f"删除 tab 登记失败: {exc}")
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except Exception:
+        return True  # 没权限等情况一律当它还活着，不动它的 tab
+
+
+def _reap_orphan_tabs():
+    """补关之前被强杀（kill -9 等）没来得及关的 tab：只认 tmp/tabs/ 里登记的、原进程已经不在的、
+    仍开着且还停在 chatgpt.com / about:blank 的那个 targetId，别的 tab 一概不动。"""
+    if not TAB_REG_DIR.is_dir():
+        return
+    for f in TAB_REG_DIR.glob("*.json"):
+        try:
+            info = json.loads(f.read_text())
+            pid, port, tid = int(info["pid"]), int(info["port"]), str(info["target_id"])
+        except Exception:
+            if time.time() - f.stat().st_mtime > 86400:
+                f.unlink(missing_ok=True)
+            continue
+        if pid == os.getpid() or _pid_alive(pid):
+            continue
+        try:
+            _, body = _cdp_http(port, "/json/list")
+            tabs = {t.get("id"): t for t in json.loads(body)}
+        except Exception as exc:
+            log(f"补关检查时读不到端口 {port} 的 tab 列表（下次再试）: {exc}")
+            if time.time() - int(info.get("created") or 0) > 86400:
+                f.unlink(missing_ok=True)
+            continue
+        tab = tabs.get(tid)
+        if tab and re.match(r"^(https://chatgpt\.com/|about:blank)", tab.get("url") or ""):
+            try:
+                _cdp_http(port, f"/json/close/{tid}")
+                log(f"补关上次没关掉的 tab {tid[:8]}（原进程 {pid} 已不在）")
+            except Exception as exc:
+                log(f"补关 tab {tid[:8]} 失败（下次再试）: {exc}")
+                continue
+        f.unlink(missing_ok=True)
+
+
+def _on_signal(signum, frame):
+    """被 SIGTERM / SIGHUP / Ctrl-C 打断：不经过 Playwright，直接按 targetId 走 CDP HTTP 关掉本进程的 tab，
+    输出错误 JSON 后立即退出（此时 Playwright 可能正处在半截调用里，不能再指望它收尾）。"""
+    for tid, port in list(_ACTIVE_TABS.items()):
+        try:
+            _cdp_http(port, f"/json/close/{tid}", timeout=3)
+            _unregister_tab(tid)
+        except Exception:
+            pass
+    try:
+        name = signal.Signals(signum).name
+    except Exception:
+        name = str(signum)
+    try:
+        print(json.dumps({"error": f"被信号 {name} 中断，已关闭本进程的 tab"}, ensure_ascii=False), flush=True)
+        log(f"收到 {name}，已关闭本进程的 tab，退出")
+    except Exception:
+        pass
+    os._exit(1)
+
+
+def _install_signal_handlers():
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        try:
+            signal.signal(sig, _on_signal)
+        except Exception:
+            pass
+
+
+def _close_tab(page):
+    """只关本进程开的这个 tab（按 targetId），关掉了就删登记；没关掉就留登记，下次运行补关。"""
+    if page is None:
+        return
+    tid = page_owner_id(page)
+    if close_own_tab(page):
+        log(f"已关闭本进程的 tab {tid[:8]}")
+        if tid:
+            _unregister_tab(tid)
+    else:
+        log(f"本进程的 tab {tid[:8]} 没关掉，登记留在 tmp/tabs/，下次运行时补关")
+        _ACTIVE_TABS.pop(tid, None)
+
+
+# ---------------------------------------------------------------------------
+# 页面加载 / 输入框（沿用旧版实测有效的实现）
+# ---------------------------------------------------------------------------
 
 def _wait_textarea_editable(page, timeout_ms=150000):
     """等待 ChatGPT 输入框可见且可编辑。
 
     ChatGPT 输入框有两种形态：完全加载态是 div#prompt-textarea.ProseMirror
+    （2026-10 起新版页面的 ProseMirror div 不再带 id=prompt-textarea，选择器同时匹配
+    div.ProseMirror[contenteditable=true]）
     (contenteditable=true, 可见)；降级/loading 态并存一个隐藏的
     textarea[name=prompt-textarea] (display:none)。querySelector 按 DOM 顺序
     可能命中隐藏的 fallback，因此必须用 :visible 过滤并在 evaluate 中遍历
     候选选第一个可见且非 disabled 的元素。"""
     start = time.time()
     last_error = None
-    selector_visible = '#prompt-textarea:visible, textarea[name="prompt-textarea"]:visible'
+    selector_visible = '#prompt-textarea:visible, textarea[name="prompt-textarea"]:visible, div.ProseMirror[contenteditable="true"]:visible'
     challenge_seen_at = None
 
     while (time.time() - start) * 1000 < timeout_ms:
@@ -53,7 +402,7 @@ def _wait_textarea_editable(page, timeout_ms=150000):
                 editable = page.evaluate(
                     """
                     () => {
-                      const candidates = document.querySelectorAll('#prompt-textarea, textarea[name="prompt-textarea"]');
+                      const candidates = document.querySelectorAll('#prompt-textarea, textarea[name="prompt-textarea"], div.ProseMirror[contenteditable="true"]');
                       for (const el of candidates) {
                         const cs = window.getComputedStyle(el);
                         const rect = el.getBoundingClientRect();
@@ -80,14 +429,6 @@ def _wait_textarea_editable(page, timeout_ms=150000):
         f"prompt input not editable within {timeout_ms}ms; "
         f"last_error={last_error}; page_state={state}"
     )
-
-
-def _is_locator_visible(page, selector):
-    try:
-        locator = page.locator(selector).first
-        return locator.count() > 0 and locator.is_visible()
-    except Exception:
-        return False
 
 
 def _get_chatgpt_page_state(page):
@@ -125,15 +466,6 @@ def _is_chatgpt_loading_or_challenge(state):
     return body_len == 0 and any(marker in title for marker in loading_titles)
 
 
-def _is_chatgpt_loading_error(exc):
-    text = str(exc)
-    return (
-        "ChatGPT loading/challenge screen" in text
-        or "'title': '请稍候" in text
-        or '"title": "请稍候' in text
-    )
-
-
 def _dismiss_modal_beacon(page):
     try:
         page.evaluate(
@@ -159,287 +491,70 @@ def _dismiss_modal_beacon(page):
 def _get_prompt_text(page):
     # ChatGPT 有两个 #prompt-textarea：隐藏 fallback <textarea>(display:none) 在 DOM 前 +
     # 可见 ProseMirror <div>(contenteditable) 在后。裸 querySelector 返回第一个(隐藏 textarea，
-    # innerText 永远为空)。必须优先选 contenteditable 的 ProseMirror div，否则 insert_text 成功
-    # 后这里仍读到空 → 误判输入失败 → 回退 fill → 提交空消息（2026-07-23 实测根因）。
-    return page.evaluate(
-        """() => {
-          const all = document.querySelectorAll('#prompt-textarea, textarea[name="prompt-textarea"]');
-          let el = null;
-          for (const e of all) { if (e.isContentEditable) { el = e; break; } }
-          if (!el) { for (const e of all) { if (e.offsetWidth > 0 && e.offsetHeight > 0) { el = e; break; } } }
-          if (!el) el = all[0];
+    # innerText 永远为空)。必须优先选 contenteditable 的 ProseMirror div（2026-07-23 实测根因）。
+    try:
+        return page.evaluate("() => {" + _PICK_EDITOR_JS + r"""
           if (!el) return '';
           if (el.tagName === 'TEXTAREA' && 'value' in el) return el.value;
           return el.innerText || el.textContent || '';
-        }"""
-    )
+        }""") or ""
+    except Exception as exc:
+        log(f"读输入框失败: {exc}")
+        return ""
 
 
 def _insert_in_chunks(page, text, chunk_size=5000):
     """分块 keyboard.insert_text：首块激活 ProseMirror model，再追加剩余块。
 
     单次 insert_text 超大文本（>10K 字符）时，CDP Input.dispatchKeyEvent 序列过长，
-    ProseMirror model 更新极慢甚至落空，_get_prompt_text 长时间读到空（2026-07-23 实测：
-    55K 字符单次 insert_text 后 45s 轮询内 innerText 始终为 0，但 attempt 间 DOM 已有内容）。
-    分块输入让 model 增量更新，每块小、更新快、可被 _get_prompt_text 及时读到。"""
+    ProseMirror model 更新极慢甚至落空（2026-07-23 实测：55K 字符单次 insert_text 后 45s 轮询内
+    innerText 始终为 0）。分块输入让 model 增量更新，每块小、更新快。
+
+    每块写完先等输入框里确实是"到目前为止的全部内容"，下一块之前把光标放回末尾：
+    2026-11-22 实测 6275 字符分两块、块间只 sleep 0.8s 时，第二块开头 50 个字符被插到了全文末尾
+    （ProseMirror 还在处理上一块，光标不在末尾）；改成等前缀 + 光标归位后，5.5 万字符 11 块逐字一致。
+    某块之后前缀对不上就不再往下写，由调用方核对后清空重写。"""
     if not text:
         return
     if len(text) <= chunk_size:
         page.keyboard.insert_text(text)
         return
-    # 首块：激活 ProseMirror editor view（光标在末尾）
-    page.keyboard.insert_text(text[:chunk_size])
-    time.sleep(0.8)
-    # 追加剩余块（不清空，光标保持在末尾，逐块追加）
-    for i in range(chunk_size, len(text), chunk_size):
-        page.keyboard.insert_text(text[i:i + chunk_size])
-        time.sleep(0.3)
-
-
-def _fill_prompt_robust(page, textarea, question):
-    """可靠填入 ChatGPT contenteditable 输入框，兼容超长 prompt。
-
-    ChatGPT 输入框是 ProseMirror contenteditable <div>。fill()/execCommand/DOM
-    写入只改视觉 DOM，ProseMirror 内部 model 不更新，提交时发送空内容导致消息
-    不进对话（2026-06-27 实测：fill 后 innerText 有值，点 send 仅短暂出现 stop
-    按钮但主对话区 articles=0，消息未发送）。只有真实键盘事件 (keyboard.insert_text)
-    能让 ProseMirror model 更新并真正提交。因此 contenteditable 一律优先真实键盘。"""
-    # query.py 始终新建 tab，新 tab 在后台时 keyboard 事件无法激活 ProseMirror（insert_text
-    # 落空、_get_prompt_text 读到空、最终 fill 发送空消息）。必须先把 page 带到前台，再用
-    # 真实鼠标点击输入框中心建立焦点，ProseMirror editor 才会接受 keyboard 输入（2026-07-21 实测）。
-    try:
-        page.bring_to_front()
-    except Exception:
-        pass
-    try:
-        _box = textarea.bounding_box()
-        if _box:
-            page.mouse.click(_box["x"] + _box["width"] / 2, _box["y"] + _box["height"] / 2)
-            time.sleep(0.5)
-    except Exception:
-        pass
-    textarea.focus()
-    textarea.click()
-
-    # 检测是否 contenteditable（ProseMirror）。真实键盘是其 model 唯一认可的输入。
-    try:
-        is_contenteditable = textarea.evaluate(
-            "el => el.isContentEditable === true || el.getAttribute('contenteditable') === 'true'"
-        )
-    except Exception:
-        is_contenteditable = False
-
-    if is_contenteditable:
-        try:
-            print("DEBUG: contenteditable(ProseMirror) 使用 keyboard.insert_text 输入", file=sys.stderr)
-            textarea.focus()
-            page.keyboard.press("Control+A")
-            page.keyboard.press("Backspace")
-            time.sleep(0.5)
-            _insert_in_chunks(page, question)
-            time.sleep(1.5)
-            input_text = _get_prompt_text(page)
-            if input_text and len(input_text.strip()) > 0:
-                print(f"DEBUG: insert_text(分块) 成功(len={len(input_text)})", file=sys.stderr)
-                return input_text
-            # ProseMirror editor view 在新 tab/页面切换后有挂载延迟，首次 insert_text 可能落空。
-            # 真实键盘是 ProseMirror model 唯一认可的输入，重试 insert_text 比 fallback execCommand 更可靠
-            # （2026-07-21 实测：页面稳定后 keyboard.insert_text 必成功，execCommand 反而读不到内容）。
-            # ProseMirror editor view 在新 tab/页面切换后有挂载延迟（实测页面稳定后必能写入，
-            # 但新 tab 刚 goto 完 ProseMirror 可能尚未就绪）。轮询等待最多 45s，每 ~3s 重新
-            # 聚焦并尝试 insert_text，直到内容真正进入 ProseMirror model。真实键盘是其 model
-            # 唯一认可的输入方式，比 fallback execCommand/fill 可靠（2026-07-21 实测）。
-            _pm_deadline = time.time() + 45
-            _pm_round = 0
-            while time.time() < _pm_deadline:
-                _pm_round += 1
-                print(f"DEBUG: 等待 ProseMirror 就绪并重试 insert_text (轮 {_pm_round})", file=sys.stderr)
-                textarea.focus()
-                textarea.click()
-                time.sleep(2)
-                page.keyboard.press("Control+A")
-                page.keyboard.press("Backspace")
-                time.sleep(0.3)
-                _insert_in_chunks(page, question)
-                time.sleep(1.5)
-                input_text = _get_prompt_text(page)
-                if input_text and len(input_text.strip()) > 0:
-                    print(f"DEBUG: ProseMirror 就绪，insert_text(分块) 成功(len={len(input_text)}, 轮 {_pm_round})", file=sys.stderr)
-                    return input_text
-            print(f"DEBUG: 轮询 45s 后 ProseMirror 仍不可输入(len={len(input_text or '')})，尝试 execCommand insertText", file=sys.stderr)
-            # 2026-07-19 新增 fallback：ChatGPT composer 变更后 keyboard.insert_text 对部分账号/长 prompt 失效，
-            # 实测 document.execCommand('insertText') 能正确更新 ProseMirror model 并真正提交（短文本 Say OK 验证发送成功）。
-            textarea.focus()
-            page.evaluate(
-                """(text) => {
-                    const _a = document.querySelectorAll('#prompt-textarea, textarea[name="prompt-textarea"]'); let el = null; for (const _e of _a) { if (_e.isContentEditable) { el = _e; break; } } if (!el) { for (const _e of _a) { if (_e.offsetWidth > 0 && _e.offsetHeight > 0) { el = _e; break; } } } el = el || _a[0];
-                    if (!el) return;
-                    el.focus();
-                    document.execCommand('selectAll', false, null);
-                    document.execCommand('insertText', false, text);
-                }""",
-                question,
-            )
-            time.sleep(1)
-            input_text = _get_prompt_text(page)
-            if input_text and len(input_text.strip()) > 0:
-                print(f"DEBUG: execCommand insertText 成功(len={len(input_text)})", file=sys.stderr)
-                return input_text
-            print(f"DEBUG: execCommand insertText 后输入框仍空(len={len(input_text or '')})，回退 fill", file=sys.stderr)
-        except Exception as exc:
-            print(f"DEBUG: contenteditable 输入异常，回退 fill: {exc}", file=sys.stderr)
-
-    # 非 contenteditable（真 textarea）或 keyboard 回退：用 fill
-    textarea.fill(question, timeout=120000)
-    input_text = _get_prompt_text(page)
-    if input_text and len(input_text.strip()) > 0:
-        return input_text
-
-    # DOM 兜底（对 ProseMirror 通常无效，仅真 textarea fill 失效时兜底）
-    page.evaluate(
-        """
-        (text) => {
-          const _a = document.querySelectorAll('#prompt-textarea, textarea[name="prompt-textarea"]'); let el = null; for (const _e of _a) { if (_e.isContentEditable) { el = _e; break; } } if (!el) { for (const _e of _a) { if (_e.offsetWidth > 0 && _e.offsetHeight > 0) { el = _e; break; } } } el = el || _a[0];
-          if (!el) throw new Error('prompt textarea missing');
-          el.focus();
-          if ('value' in el) {
-            el.value = text;
-          } else {
-            el.innerText = text;
-            el.textContent = text;
-          }
-          el.dispatchEvent(new InputEvent('input', {bubbles: true, inputType: 'insertText', data: text}));
-          el.dispatchEvent(new Event('change', {bubbles: true}));
-        }
-        """,
-        question,
-    )
-    time.sleep(1)
-    return _get_prompt_text(page)
-
-
-def _debug_screenshot(page, prefix):
-    path = f"/tmp/{prefix}-{int(time.time())}.png"
-    try:
-        page.screenshot(path=path, full_page=False)
-        print(f"DEBUG: screenshot saved: {path}", file=sys.stderr)
-    except Exception as exc:
-        print(f"DEBUG: screenshot failed: {exc}", file=sys.stderr)
-    return path
-
-
-def _verify_prompt_submitted(page, before_user_count, timeout_sec=30):
-    """确认 ChatGPT 已收到用户消息或进入生成态。"""
-    stop_sel = 'button[data-testid="stop-button"], button[aria-label*="停止"], button[aria-label*="Stop"]'
-    end = time.time() + timeout_sec
-    last_state = None
-    while time.time() < end:
-        try:
-            state = page.evaluate(
-                """
-                (stopSel) => {
-                  const userCount = document.querySelectorAll('[data-message-author-role="user"]').length;
-                  const assistantCount = document.querySelectorAll('[data-message-author-role="assistant"]').length;
-                  const stopVisible = !!document.querySelector(stopSel);
-                  const prompt = document.querySelector('#prompt-textarea, textarea[name="prompt-textarea"]');
-                  const promptText = prompt ? ('value' in prompt ? prompt.value : (prompt.innerText || prompt.textContent || '')) : '';
-                  return {userCount, assistantCount, stopVisible, promptTextLength: (promptText || '').trim().length};
-                }
-                """,
-                stop_sel,
-            )
-            last_state = state
-            if state.get("userCount", 0) > before_user_count or state.get("stopVisible") or state.get("assistantCount", 0) > 0:
-                print(f"DEBUG: submit verified: {state}", file=sys.stderr)
-                return state
-        except Exception as exc:
-            print(f"DEBUG: submit verify exception: {exc}", file=sys.stderr)
-        time.sleep(1)
-    screenshot = _debug_screenshot(page, "chatgpt-submit-not-verified")
-    raise RuntimeError(f"submit not verified within {timeout_sec}s; state={last_state}; screenshot={screenshot}")
-
-
-def _submit_prompt_robust(page, textarea, submit_button, before_user_count):
-    """提交 prompt，并在点击不生效时使用键盘和 DOM 兜底。"""
-    attempts = [
-        ("click send button", lambda: submit_button.click(timeout=30000)),
-        ("keyboard Enter", lambda: (textarea.focus(), page.keyboard.press("Enter"))),
-        ("keyboard Control+Enter", lambda: (textarea.focus(), page.keyboard.press("Control+Enter"))),
-        (
-            "DOM click visible send",
-            lambda: page.evaluate(
-                """
-                () => {
-                  const selectors = 'button[data-testid="send-button"], button[aria-label*="发送"], button[aria-label*="Send"]';
-                  const buttons = Array.from(document.querySelectorAll(selectors)).filter((btn) => {
-                    const style = window.getComputedStyle(btn);
-                    const rect = btn.getBoundingClientRect();
-                    const ariaDisabled = (btn.getAttribute('aria-disabled') || '').toLowerCase() === 'true';
-                    return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0 && !btn.disabled && !ariaDisabled;
-                  });
-                  const btn = buttons[buttons.length - 1] || buttons[0];
-                  if (!btn) throw new Error('visible send button missing');
-                  btn.click();
-                  return true;
-                }
-                """
-            ),
-        ),
-        (
-            "form requestSubmit",
-            lambda: page.evaluate(
-                """
-                () => {
-                  const prompt = document.querySelector('#prompt-textarea, textarea[name="prompt-textarea"]');
-                  const form = prompt ? prompt.closest('form') : null;
-                  if (!form) throw new Error('prompt form missing');
-                  if (form.requestSubmit) form.requestSubmit();
-                  else form.dispatchEvent(new Event('submit', {bubbles: true, cancelable: true}));
-                  return true;
-                }
-                """
-            ),
-        ),
-    ]
-
-    last_error = None
-    for label, action in attempts:
-        print(f"DEBUG: 尝试提交: {label}", file=sys.stderr)
-        _dismiss_modal_beacon(page)
-        try:
-            action()
-        except Exception as exc:
-            last_error = exc
-            print(f"DEBUG: 提交尝试失败 ({label}): {exc}", file=sys.stderr)
+    for i in range(0, len(text), chunk_size):
+        if i:
             try:
-                stop_visible = page.locator('button[data-testid="stop-button"], button[aria-label*="停止"], button[aria-label*="Stop"]').count() > 0
-            except Exception:
-                stop_visible = False
-            if not stop_visible:
-                continue
-
-        try:
-            return _verify_prompt_submitted(page, before_user_count, timeout_sec=20)
-        except Exception as exc:
-            last_error = exc
-            print(f"DEBUG: 提交未验证 ({label}): {exc}", file=sys.stderr)
-
-    raise RuntimeError(f"submit failed after fallbacks: {last_error}")
+                page.evaluate("() => {" + _PICK_EDITOR_JS + r"""
+                  if (!el) return;
+                  el.focus();
+                  const r = document.createRange();
+                  r.selectNodeContents(el);
+                  r.collapse(false);
+                  const s = window.getSelection();
+                  s.removeAllRanges();
+                  s.addRange(r);
+                }""")
+            except Exception as exc:
+                log(f"分块输入：光标移到末尾失败: {exc}")
+        piece = text[i:i + chunk_size]
+        page.keyboard.insert_text(piece)
+        prefix = text[:i + len(piece)]
+        wants = {_norm(prefix), _display_norm(prefix)}
+        end = time.time() + 10 + len(piece) / 1000
+        while _norm(_get_prompt_text(page)) not in wants:
+            if time.time() > end:
+                log(f"分块输入：第 {i // chunk_size + 1} 块写完后输入框内容与已写部分对不上，停止分块")
+                return
+            time.sleep(0.3)
 
 
 def _goto_chatgpt(page, timeout_ms=60000):
     """导航到 chatgpt.com。chatgpt.com 是 SPA，在新 tab 导航时 domcontentloaded
     事件有时长时间不触发（页面实际会继续加载）。这里捕获 goto 超时后继续，
-    由后续 _wait_textarea_editable 等待真实输入框就绪作为兜底，避免导航事件
-    超时直接判定整个查询失败。"""
+    由后续 _wait_textarea_editable 等待真实输入框就绪作为兜底。"""
     try:
-        page.goto("https://chatgpt.com/", wait_until="domcontentloaded", timeout=timeout_ms)
+        page.goto(CHATGPT_URL, wait_until="domcontentloaded", timeout=timeout_ms)
     except Exception as exc:
-        print(f"DEBUG: goto chatgpt domcontentloaded 超时({exc})，由等待输入框兜底继续", file=sys.stderr)
-    # 主动等待页面脱离 loading 态（最多 90 秒）。chatgpt SPA 走代理时
-    # domcontentloaded 可能长时间不触发，但 document.readyState 会在后台推进，
-    # 这里轮询确保进入交互态后再交给 _wait_textarea_editable，避免在 loading
-    # 态下空等输入框超时。
+        log(f"goto chatgpt domcontentloaded 超时({exc})，由等待输入框兜底继续")
+    # 主动等待页面脱离 loading 态（最多 90 秒）
     for _ in range(45):
         try:
             ready = page.evaluate("() => document.readyState")
@@ -449,475 +564,541 @@ def _goto_chatgpt(page, timeout_ms=60000):
             pass
         time.sleep(2)
 
-    # ChatGPT can land on a blank "please wait" / "请稍候..." interstitial
-    # whose document is technically loaded but has no composer. Detect it here
-    # so callers get a clear page-state error instead of repeated textarea
-    # timeouts.
+    # ChatGPT 可能停在空白的 "please wait" / "请稍候..." 页（document 已加载但没有输入框），这里识别并刷新
     last_state = None
     for attempt in range(1, 7):
         last_state = _get_chatgpt_page_state(page)
         if not _is_chatgpt_loading_or_challenge(last_state):
             return
-        print(
-            f"DEBUG: ChatGPT loading/challenge screen detected "
-            f"(attempt {attempt}/6): {last_state}",
-            file=sys.stderr,
-        )
+        log(f"ChatGPT loading/challenge screen detected (attempt {attempt}/6): {last_state}")
         try:
             page.reload(wait_until="domcontentloaded", timeout=30000)
         except Exception as exc:
-            print(f"DEBUG: reload while waiting for ChatGPT failed: {exc}", file=sys.stderr)
+            log(f"reload while waiting for ChatGPT failed: {exc}")
         time.sleep(10)
 
     raise RuntimeError(f"ChatGPT loading/challenge screen did not clear: {last_state}")
 
 
-def _execute_query(page, question, output_file=None, output_format="json"):
-    """
-    核心查询逻辑：在已有的 page 上执行 ChatGPT 查询。
-    不管理 CDP 连接，由调用方负责连接/断开。
-    错误通过 raise 抛出。
+# ---------------------------------------------------------------------------
+# 一次完整查询：开 tab → 输入 → 提交 → 等回答 → 读回答 → 关 tab
+# ---------------------------------------------------------------------------
 
-    Args:
-        page: Playwright Page 对象
-        question: 问题文本
-        output_file: 输出文件路径（可选）
-        output_format: 输出格式 (json/markdown/raw/md)
-
-    Returns:
-        dict: {"answer": ..., "question": ...}
-    """
-    # 3) 导航到 ChatGPT 新对话
-    print("DEBUG: 打开 ChatGPT", file=sys.stderr)
-    _goto_chatgpt(page)
-    time.sleep(3)
-
-    # 3.5) 确保进入新对话：若导航后页面仍在已有对话（存在 user 消息残留，
-    #       常见于预检 Say OK 或上次查询未清理），点击侧栏 New chat 重置，
-    #       防止新问题被追加到脏对话上下文导致返回异常短答（如预检后
-    #       get-dev-info 返回 "OK" 2 字节的污染事故）。正常新对话
-    #       ([data-message-author-role="user"] count==0) 时本块不执行，零影响。
+def _state(page):
     try:
-        _dirty_user_count = page.locator('[data-message-author-role="user"]').count()
-        if _dirty_user_count > 0:
-            print(f"DEBUG: 检测到脏对话({_dirty_user_count}条user消息)，重置为新对话", file=sys.stderr)
-            _new_chat = page.locator(
-                'nav a[href="/"], a[aria-label*="New chat" i], a[aria-label*="新建对话"], '
-                'button[aria-label*="New chat" i], button[aria-label*="新建对话"]'
-            ).first
-            try:
-                _new_chat.wait_for(state="visible", timeout=3000)
-                _new_chat.click()
-                time.sleep(2)
-                print("DEBUG: 已点击 New chat 重置为新对话", file=sys.stderr)
-            except Exception:
-                print("DEBUG: New chat 按钮不可用，兜底重新 goto 根 URL", file=sys.stderr)
-                _goto_chatgpt(page)
-                time.sleep(3)
-    except Exception as e:
-        print(f"DEBUG: 脏对话检测/重置异常({e})，继续后续流程", file=sys.stderr)
+        return page.evaluate(STATE_JS)
+    except Exception as exc:
+        return {"error": str(exc)}
 
-    # 4) 进入输入阶段前先清理遮挡；真正的等待交给后面的重试逻辑
-    print("DEBUG: 等待输入框", file=sys.stderr)
-    _dismiss_modal_beacon(page)
 
-    # 5) 聚焦、输入并提交（提交链路失败时整页重试一次）
-    print(f"DEBUG: 输入问题 (长度={len(question)})", file=sys.stderr)
-    last_submit_error = None
+def _brief(s):
+    """日志 / 报错里用的页面状态摘要。"""
+    keys = ("path", "users", "assistants", "len", "turnState", "asstCopy", "stop", "head", "error")
+    return {k: s[k] for k in keys if s.get(k) not in (None, "", 0, False)}
 
-    for submit_chain_attempt in range(1, 3):
-        last_fill_error = None
-        textarea = None
 
-        for attempt in range(1, 4):
-            try:
-                _dismiss_modal_beacon(page)
-                textarea = _wait_textarea_editable(page, timeout_ms=60000)
-                input_text = _fill_prompt_robust(page, textarea, question)
-                print(f"DEBUG: 输入框内容 (长度={len(input_text)})", file=sys.stderr)
+def _scan_limit(page):
+    """失败路径上看一眼页面有没有"额度用完"的提示，有就转成 UsageLimitError（不再重试）。"""
+    try:
+        r = page.evaluate(LIMIT_JS, {"hard": LIMIT_HARD_RE, "soft": LIMIT_SOFT_RE})
+    except Exception as exc:
+        log(f"扫描额度提示失败: {exc}")
+        return
+    for t in r.get("softs") or []:
+        log(f"页面提示（降级模型，不算额度用完）: {t}")
+    if r.get("hits"):
+        shot = _debug_screenshot(page, "chatgpt-usage-limit")
+        raise UsageLimitError(f"ChatGPT 账号额度已用完: {r['hits'][0]}; screenshot={shot}")
 
-                if not input_text or len(input_text.strip()) == 0:
-                    raise RuntimeError("input is empty after robust fill")
 
-                break
-            except Exception as e:
-                last_fill_error = e
-                print(f"DEBUG: 第 {attempt}/3 次 fill 失败: {e}", file=sys.stderr)
-                if attempt >= 3:
-                    raise
-                print("DEBUG: 重载 ChatGPT 页面后重试 fill", file=sys.stderr)
-                _goto_chatgpt(page)
-                time.sleep(3)
-                _dismiss_modal_beacon(page)
-                _wait_textarea_editable(page, timeout_ms=60000)
-
-        if textarea is None:
-            raise RuntimeError(f"fill failed: {last_fill_error}")
-
-        try:
-            print("DEBUG: 查找提交按钮", file=sys.stderr)
-            before_user_count = page.locator('[data-message-author-role="user"]').count()
-            submit_button = page.locator('button[data-testid="send-button"], button[aria-label*="发送"], button[aria-label*="Send"]').first
-            if not submit_button.is_visible():
-                _debug_screenshot(page, "chatgpt-submit-button-missing")
-                raise RuntimeError("submit button not found")
-
-            print(f"DEBUG: 提交问题 (链路尝试 {submit_chain_attempt}/2)", file=sys.stderr)
-            _submit_prompt_robust(page, textarea, submit_button, before_user_count)
-            last_submit_error = None
-            break
-        except Exception as e:
-            last_submit_error = e
-            print(f"DEBUG: 第 {submit_chain_attempt}/2 次提交链路失败: {e}", file=sys.stderr)
-            if submit_chain_attempt >= 2:
-                raise
-            print("DEBUG: 重载 ChatGPT 页面后重试整条提交链路", file=sys.stderr)
+def _prepare_fresh(page):
+    """等输入框可编辑，并确认是空白新对话（路径里没有 /c/、页面上没有任何消息）。返回输入框 locator。"""
+    for round_ in (1, 2):
+        composer = _wait_textarea_editable(page, timeout_ms=60000)
+        s = _state(page)
+        if s.get("error"):
+            raise RuntimeError(f"读取页面状态失败: {s['error']}")
+        if not ("/c/" in (s.get("path") or "") or s.get("users") or s.get("assistants")):
+            return composer
+        if round_ == 1:
+            log(f"新 tab 不是空白新对话（{_brief(s)}），重新打开一次 chatgpt.com")
             _goto_chatgpt(page)
-            time.sleep(3)
-            _dismiss_modal_beacon(page)
+    shot = _debug_screenshot(page, "chatgpt-not-fresh")
+    raise RuntimeError(f"拿到的不是空白新对话 tab（{_brief(s)}），换新 tab 重试; screenshot={shot}")
 
-    if last_submit_error is not None:
-        raise RuntimeError(f"submit flow failed: {last_submit_error}")
 
-    # 7) 等待回答完成
-    print("DEBUG: 等待回答完成", file=sys.stderr)
-
-    STOP_SEL = 'button[data-testid="stop-button"], button[aria-label*="停止"], button[aria-label*="Stop"]'
-
-    print("DEBUG: 等待开始生成", file=sys.stderr)
-    for i in range(90):  # 最多等待15分钟
-        time.sleep(10)
+def _check_logged_in(page):
+    """页面上有 Log in 按钮 = 没登录（未登录时 ChatGPT 也给输入框，但不是账号里的模型，回答不能用）。"""
+    for i in range(2):
         try:
-            if page.locator(STOP_SEL).count() > 0:
-                print("DEBUG: 已开始生成", file=sys.stderr)
-                break
-            has_reply = page.evaluate("""
-                () => {
-                  const msgs = document.querySelectorAll('[data-message-author-role="assistant"]');
-                  if (msgs.length === 0) return false;
-                  const text = (msgs[msgs.length-1].textContent || '').trim();
-                  if (text.length === 0) return false;
-                  // 新版 ChatGPT reasoning(思考)阶段, assistant 容器先渲染占位文字("正在思考"/"Thinking"
-                  // 等). 此时若 stop 按钮未被 STOP_SEL 匹配(新版 reasoning 控件选择器变化), has_reply 会
-                  // 误判"短回答完成"提前 break, 最终提取到占位文字(amyhunt.wiki classify 3 次都拿到
-                  // "正在思考"而非分类JSON 的根因). 排除 reasoning 占位, 让循环继续等到真正正文出现.
-                  const ph = ['正在思考','正在生成','思考中','生成中','thinking','reasoning','思考'];
-                  const lower = text.toLowerCase();
-                  for (const p of ph) {
-                    if (lower === p || lower === p + '...' || lower === p + '…' || lower.startsWith(p)) return false;
-                  }
-                  return true;
-                }
-            """)
-            if has_reply:
-                print("DEBUG: 回答已完成（短回答）", file=sys.stderr)
-                break
-        except:
+            if not page.evaluate(LOGIN_JS):
+                return
+        except Exception as exc:
+            log(f"登录状态检查失败（跳过）: {exc}")
+            return
+        if i == 0:
+            time.sleep(3)  # 会话刚加载时可能闪一下未登录界面，隔 3s 再看一次
+    shot = _debug_screenshot(page, "chatgpt-not-logged-in")
+    raise NotLoggedInError(f"ChatGPT 未登录（页面上有 Log in 按钮），需要人工登录; screenshot={shot}")
+
+
+def _clear_composer(page, composer):
+    """清空输入框（新 tab 里可能被 ChatGPT 恢复了草稿）。清干净返回 True。"""
+    try:
+        composer.focus()
+        page.keyboard.press(SELECT_ALL)
+        page.keyboard.press("Backspace")
+    except Exception as exc:
+        log(f"键盘清空输入框异常: {exc}")
+    time.sleep(0.3)
+    if _norm(_get_prompt_text(page)) == "":
+        return True
+    try:
+        page.evaluate("() => {" + _PICK_EDITOR_JS + r"""
+          if (!el) return;
+          el.focus();
+          if (el.tagName === 'TEXTAREA') { el.select(); }
+          document.execCommand('selectAll', false, null);
+          document.execCommand('delete', false, null);
+        }""")
+    except Exception as exc:
+        log(f"execCommand 清空输入框异常: {exc}")
+    time.sleep(0.3)
+    return _norm(_get_prompt_text(page)) == ""
+
+
+def _read_composer_until(page, wants, question):
+    """写入后读输入框，长文本 ProseMirror 更新慢，对不上时再等一会儿。"""
+    end = time.time() + 2 + len(question) / 10000
+    while True:
+        got = _norm(_get_prompt_text(page))
+        if got in wants or time.time() > end:
+            return got
+        time.sleep(0.5)
+
+
+def _fill_exact(page, composer, question, wants):
+    """把提问写进本 tab 的输入框，写完逐字核对（只比字母数字汉字）必须和提问一致，否则清空重写。
+
+    ProseMirror 只认真实键盘输入（fill / DOM 写入只改视觉 DOM，提交的是空内容，2026-06-27 实测），
+    且新 tab 必须先带到前台、真实鼠标点一下输入框才接受键盘输入（2026-07-21 实测）。"""
+    try:
+        page.bring_to_front()
+    except Exception:
+        pass
+    try:
+        box = composer.bounding_box()
+        if box:
+            page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            time.sleep(0.5)
+    except Exception as exc:
+        log(f"点击输入框异常: {exc}")
+
+    want_len = len(_norm(question))
+    deadline = time.time() + 45
+    rnd, got = 0, ""
+    while True:
+        rnd += 1
+        if _clear_composer(page, composer):
+            try:
+                _insert_in_chunks(page, question)
+            except Exception as exc:
+                log(f"第 {rnd} 轮输入异常: {exc}")
+            time.sleep(1 + len(question) / 20000)
+            got = _read_composer_until(page, wants, question)
+            if got in wants:
+                log(f"输入成功并核对一致 (len={len(question)}, 第 {rnd} 轮)")
+                return
+            log(f"第 {rnd} 轮输入后内容不一致（输入框 {len(got)} / 提问 {want_len} 个字母数字），清空重写")
+        else:
+            log(f"第 {rnd} 轮：输入框清不干净（还剩 {len(_norm(_get_prompt_text(page)))} 个字母数字）")
+        if time.time() > deadline:
+            break
+        time.sleep(2)
+        try:
+            composer.click(timeout=5000)
+        except Exception:
             pass
 
-    # 等待回答真正完成
-    prev_text_len = 0
-    stable_count = 0
-    STABLE_REQUIRED = 3
-    eval_error_streak = 0  # 连续 evaluate 异常计数: tab 被关闭/导航走(端口冲突)时 fail-fast
-
-    for attempt in range(480):  # 最多等待40分钟
-        time.sleep(5)
-
+    # 兜底 1：execCommand insertText（2026-07-19 实测能更新 ProseMirror model 并真正提交）
+    log("键盘输入 45s 内没对上，改用 execCommand insertText")
+    if _clear_composer(page, composer):
         try:
-            has_stop = _is_locator_visible(page, STOP_SEL)
-            has_streaming = page.evaluate(
-                "!!document.querySelector('[class*=\"streaming\"]')"
-            )
+            page.evaluate("(text) => {" + _PICK_EDITOR_JS + r"""
+              if (!el) return;
+              el.focus();
+              document.execCommand('insertText', false, text);
+            }""", question)
+        except Exception as exc:
+            log(f"execCommand insertText 异常: {exc}")
+        time.sleep(1 + len(question) / 20000)
+        got = _read_composer_until(page, wants, question)
+        if got in wants:
+            log(f"execCommand insertText 成功并核对一致 (len={len(question)})")
+            return
+    # 兜底 2：只有真 textarea（降级形态）才用 fill；ProseMirror 上 fill 会提交空内容
+    try:
+        is_textarea = composer.evaluate("el => el.tagName === 'TEXTAREA'")
+    except Exception:
+        is_textarea = False
+    if is_textarea:
+        try:
+            composer.fill(question, timeout=60000)
+        except Exception as exc:
+            log(f"textarea fill 异常: {exc}")
+        got = _read_composer_until(page, wants, question)
+        if got in wants:
+            log(f"textarea fill 成功并核对一致 (len={len(question)})")
+            return
+    shot = _debug_screenshot(page, "chatgpt-fill-failed")
+    raise RuntimeError(f"输入框写入失败（输入框 {len(got)} / 提问 {want_len} 个字母数字）; screenshot={shot}")
 
-            text_lens = page.evaluate("""
-                () => {
-                  const msgs = document.querySelectorAll('[data-message-author-role="assistant"]');
-                  let assistant = 0;
-                  for (const m of msgs) assistant += (m.textContent||"").length;
-                  // 取最后一条 assistant 消息文本头部, 用于降级判定区分"真实正文"与"reasoning 占位文字"("正在思考"等)
-                  let assistantHead = "";
-                  if (msgs.length > 0) assistantHead = (msgs[msgs.length-1].textContent||"").trim().slice(0, 80);
-                  // 新版 ChatGPT (2026-07): 回复正文渲染在 div.contents 容器, 无 data-message-author-role
-                  // 标记, 也无 article / [class*="markdown"] 结构. 取所有 div.contents 中最长 innerText
-                  // 作为真实回复长度 (空容器/侧栏短片段自动排除). 这是新版下可靠度量回复长度的途径.
-                  let contentsMax = 0;
-                  for (const c of document.querySelectorAll("div.contents")) {
-                    const t = (c.innerText || "").trim().length;
-                    if (t > contentsMax) contentsMax = t;
-                  }
-                  let fallback = 0;
-                  if (assistant === 0 && contentsMax === 0) {
-                    // 最后兜底: main 区域 innerText 长度 (含用户问题回显, 仅用于稳定性判断,
-                    // 不可单独用于"回答完成"判定 —— 需配合 has_copy_reply 保护)
-                    const main = document.querySelector("main") || document.body;
-                    fallback = (main.innerText || "").length;
-                  }
-                  return {assistant: assistant, contentsMax: contentsMax, fallback: fallback, assistantHead: assistantHead};
-                }
-            """)
-            if isinstance(text_lens, dict):
-                assistant_len = text_lens.get("assistant", 0)
-                contents_len = text_lens.get("contentsMax", 0)
-                assistant_head = text_lens.get("assistantHead", "")
-                # cur_text_len (真实回复长度): 优先 assistant, 其次 div.contents, 最后 main 兜底
-                cur_text_len = assistant_len if assistant_len > 0 else (contents_len if contents_len > 0 else text_lens.get("fallback", 0))
-            else:
-                assistant_len = 0
-                cur_text_len = 0
-                assistant_head = ""
 
-            has_copy_reply = page.evaluate("""
-                () => {
-                  const btns = document.querySelectorAll('button[aria-label*="复制"], button[aria-label*="Copy"]');
-                  return Array.from(btns).some(b =>
-                    (b.ariaLabel || '').includes('复制回复') || (b.ariaLabel || '').includes('复制消息') || (b.ariaLabel || '').includes('Copy reply')
-                  );
-                }
-            """)
-
-        except Exception as e:
-            eval_error_streak += 1
-            print(f"DEBUG: 检查状态异常(streak={eval_error_streak}): {e}", file=sys.stderr)
-            # 连续 ~30s(6×5s) page 读取失败 = chatgpt tab 被关闭/导航走(端口冲突时其他任务覆盖).
-            # 此时 cur_text_len 永远为 0, 下方 stable_count 与死循环保护(stable_count>=30)均无法触达,
-            # 旧逻辑会 dry-loop 直到 40min 总超时(实测 9227 被 website-create 父任务抢占时 classify 卡 5min+).
-            # 正常偶发网络抖动不会连续 6 次失败, 不会误触.
-            if eval_error_streak >= 6:
-                raise RuntimeError(f"page 连续 {eval_error_streak*5}s 读取失败(疑似 chatgpt tab 被关闭/导航走/端口冲突), 建议换 CDP 端口重试: {e}")
-            time.sleep(5)
+def _click_send(page):
+    for sel in SEND_SELECTORS:
+        loc = page.locator(sel)
+        try:
+            n = loc.count()
+        except Exception:
             continue
-
-        eval_error_streak = 0  # 读取成功, 重置连续异常计数
-
-        if cur_text_len == prev_text_len and cur_text_len > 0:
-            stable_count += 1
-        else:
-            stable_count = 0
-        prev_text_len = cur_text_len
-
-        # 完成判定: has_copy_reply(复制按钮出现=回复已存在) + 文本稳定 + 真实 assistant 消息长度>0
-        # 关键: 必须用 assistant_len>0 (真实 data-message-author-role="assistant" 消息), 不能用 cur_text_len.
-        # 原因: effort=极高 + 复杂prompt 触发 ChatGPT web search 时, 搜索框/搜索结果摘要会渲染进 div.contents
-        # 导致 contents_len>0 且稳定, has_copy_reply 也可能误中 → 旧逻辑(cur_text_len>0)会提前判定完成,
-        # 提取出搜索内容/问题回显 (assistant_len=0 的垃圾产物). 实测新版 ChatGPT 回复仍带
-        # data-message-author-role="assistant" 标记, 故 assistant_len>0 是区分"真实回答"vs"搜索内容"的可靠信号.
-        # reasoning 占位公共判定: assistant 仅"正在思考/Thinking"等占位时, 即使 has_copy_reply + 文本稳定,
-        # 也绝不能判完成 —— 否则 ~20s 提前抢答占位文字. 主完成条件(下)与降级条件(not has_stop)共用此判定.
-        # 2026-08-04 trends A2 曾因主完成条件缺此排除, 5 轮全部 ~20s 抢答"正在思考"(assistant_len=4) → 0 有效候选.
-        _ph = ['正在思考','正在生成','思考中','生成中','thinking','reasoning','思考']
-        _lower_head = (assistant_head or "").lower()
-        _is_reasoning = any(_lower_head == p or _lower_head == p + '...' or _lower_head == p + '…' or _lower_head.startswith(p) for p in _ph)
-
-        if has_copy_reply and stable_count >= STABLE_REQUIRED and assistant_len > 0 and not _is_reasoning:
-            print(f"DEBUG: 回答完成 (等待了 {(attempt+1)*5} 秒, assistant_len={assistant_len}, cur_text_len={cur_text_len}, stop_visible={has_stop}, stream={has_streaming})", file=sys.stderr)
-            break
-
-        # 降级完成判定 (无复制按钮场景): stop 按钮消失(生成结束) + 文本稳定30s + 真实 assistant 消息长度>0
-        # 不依赖 has_streaming: [class*="streaming"] 会匹配 CSS streaming-animation 动画类, 始终为 True 不可靠
-        if not has_stop and stable_count >= 6:
-            # _is_reasoning 已在上方主完成条件前计算 (公共判定), 此处复用.
-            if assistant_len > 0 and not _is_reasoning:
-                print(f"DEBUG: 回答完成-降级判断 (等待了 {(attempt+1)*5} 秒, assistant_len={assistant_len}, cur_text_len={cur_text_len})", file=sys.stderr)
-                break
-            elif assistant_len > 0 and _is_reasoning:
-                # assistant 仅 reasoning 占位, stop 不可见, 不 break 也不报错, 继续等真正正文
-                print(f"DEBUG: 降级命中但 assistant 仅为 reasoning 占位(head={assistant_head!r}), 继续等待真正正文...", file=sys.stderr)
-            else:
-                # stop 消失 + 文本稳定30s + 仍无真实 assistant 消息 (assistant_len=0)
-                # → 搜索/reasoning 已结束但未输出回答正文 (仅有 div.contents 搜索内容/问题回显, 非真实回答), 判定失败
-                print(f"DEBUG: 搜索/reasoning 结束但无真实 assistant 回复(等待了 {(attempt+1)*5} 秒, cur_text_len={cur_text_len}), 判定未输出回答", file=sys.stderr)
-                raise RuntimeError("ChatGPT 搜索/reasoning 完成但未输出真实 assistant 回复(stop 消失 30s 后仍无 data-message-author-role=assistant 消息)")
-
-        # 死循环硬保护: 文本长时间停滞(stable_count>=30 ≈ 150s 无变化) 且无 copy_reply
-        # → ChatGPT 卡在 web search/reasoning 死循环(stop 始终在, 持续 search 不产出回复),
-        #   line 678(需 has_copy_reply) 和 line 684(需 not has_stop) 都不满足, stable 持续累加.
-        #   提前失败让上层换 CDP 端口/回退, 而非干等 40min 总超时.
-        # 实测: Void Hunters 新游戏 get-dev-info 在 9227 卡到 stable=44(220s) 仍未触发完成判定,
-        #       手动 kill 才避免 40min 浪费. 正常回复持续增长会重置 stable_count, 不会误触本保护.
-        # reasoning 占位长时间停滞也判死循环 (_is_reasoning 卡 150s 无进展 → 换 CDP 端口, 不干等 40min)
-        if stable_count >= 30 and (not has_copy_reply or _is_reasoning):
-            print(f"DEBUG: 回复停滞 {stable_count*5}s 无完成信号(copy_reply={has_copy_reply}, stop={has_stop}, assistant_len={assistant_len}), 判定 ChatGPT 死循环", file=sys.stderr)
-            raise RuntimeError(f"ChatGPT 回复停滞 {stable_count*5}s 无完成信号(疑似 web search/reasoning 死循环, stop={has_stop}), 建议换 CDP 端口重试")
-
-        if (attempt + 1) % 12 == 0:
-            print(f"DEBUG: 仍在等待 ({(attempt+1)*5}s) stop_visible={has_stop} stream={has_streaming} len={cur_text_len} stable={stable_count} copy_reply={has_copy_reply}", file=sys.stderr)
-
-    else:
-        raise TimeoutError("timeout waiting for response (40min)")
-
-    # 滚动到页面最底部
-    print("DEBUG: 滚动到页面最底部", file=sys.stderr)
-    page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-    time.sleep(2)
-
-    # 8) 提取回答
-    print("DEBUG: 提取回答", file=sys.stderr)
-
-    response = None
-
-    try:
-        response = page.evaluate("""
-            () => {
-              // 1. 优先: data-message-author-role=assistant (旧版/部分版本仍有效)
-              const msgs = document.querySelectorAll('[data-message-author-role="assistant"]');
-              const parts = [];
-              for (const m of msgs) {
-                const t = (m.innerText || "").trim();
-                if (t) parts.push(t);
-              }
-              if (parts.length) return {text: parts.join("\\n\\n"), src: "assistant"};
-              // 2. 新版 ChatGPT (2026-07): 回复正文渲染在 div.contents, 无 author-role/article/markdown.
-              //    取所有 div.contents 中最长 innerText 作为回复正文 (空容器/侧栏短片段自动排除).
-              //    命中时无需回显检测 (div.contents 不含用户问题 prompt).
-              let best = "";
-              for (const c of document.querySelectorAll("div.contents")) {
-                const t = (c.innerText || "").trim();
-                if (t.length > best.length) best = t;
-              }
-              if (best.length > 50) return {text: best, src: "div.contents"};
-              // 3. 旧版兼容选择器
-              const sels = [
-                'article [class*="markdown"]',
-                '[class*="thread"] [class*="message-content"]',
-                'div[class*="markdown"]:not([contenteditable])',
-                '[class*="message"] [class*="markdown"]'
-              ];
-              for (const sel of sels) {
-                const els = document.querySelectorAll(sel);
-                const texts = Array.from(els).map(e => (e.innerText||"").trim()).filter(t => t.length > 50);
-                if (texts.length) return {text: texts.join("\\n\\n"), src: "fallback-sel"};
-              }
-              // 4. 最终兜底: main 区域 innerText (含侧边栏/问题回显噪声, 仅最后手段)
-              const main = document.querySelector("main");
-              const t = main ? main.innerText : (document.body.innerText || "");
-              return {text: t, src: "main"};
-            }
-        """)
-        if response and isinstance(response, dict):
-            response_text = response.get("text", "") or ""
-            src = response.get("src", "?")
-            if response_text.strip():
-                response = response_text
-                print(f"DEBUG: 提取回答文本 [src={src}]，长度={len(response)}", file=sys.stderr)
-            else:
-                raise RuntimeError("提取文本为空")
-        else:
-            raise RuntimeError("evaluate 未返回文本")
-    except Exception as e:
-        raise RuntimeError(f"response not found: {e}")
-
-    # 回显检测: 仅当提取源是 main 兜底时才有意义 (其他源不含用户问题 prompt).
-    # main 兜底可能抓到问题回显 (reasoning 卡住不输出), 此时判定失败避免污染下游
-    # (符合 CLAUDE.md ChatGPT 查询失败处理规则: 不把假数据当下游输入)
-    if response and src == "main":
-        q_norm = (question or "").strip()
-        if q_norm and len(q_norm) > 50:
-            q_probe = q_norm[:80]
-            if q_probe and q_probe in response:
-                print(f"DEBUG: main 兜底文本疑似问题回显(含用户问题开头{len(q_probe)}字符), 判定未生成回答", file=sys.stderr)
-                raise RuntimeError("ChatGPT 未生成回答正文(main 兜底抓到问题回显, 可能 reasoning 卡住不输出)")
-
-    print(f"DEBUG: 回答长度={len(response)}", file=sys.stderr)
-
-    # 9) 处理输出
-    result = {
-        "answer": response,
-        "question": question
-    }
-
-    if output_file:
-        output_path = Path(output_file)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-
-        if output_format in ("markdown", "md"):
-            output_path.write_text(response, encoding='utf-8')
-        elif output_format == "raw":
-            output_path.write_text(response, encoding='utf-8')
-        elif output_format == "json":
-            output_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
-
-        result["output"] = str(output_path)
-        print(f"DEBUG: 已保存到 {output_path}", file=sys.stderr)
-
-    return result
-
-
-def query_chatgpt(question, output_file=None, output_format="json", browser_profile=None, cdp_port=None):
-    """
-    向 ChatGPT 提问并获取回答（CLI 入口，管理连接 + 调用 _execute_query）
-
-    Args:
-        question: 问题文本
-        output_file: 输出文件路径（可选）
-        output_format: 输出格式 (json/markdown/raw)
-        browser_profile: 浏览器 profile 名称（可选）
-        cdp_port: CDP 端口号（可选；指定时直连该端口，优先于 browser_profile）
-    """
-    playwright = None
-
-    try:
-        # 1) 连接到 Chrome
-        print("DEBUG: 连接到 Chrome", file=sys.stderr)
-        if cdp_port:
-            print(f"DEBUG: 直连 CDP 端口: {cdp_port}", file=sys.stderr)
-        elif browser_profile:
-            print(f"DEBUG: 使用 browser profile: {browser_profile}", file=sys.stderr)
-        playwright, browser, context = connect_to_chrome(port=cdp_port, profile_name=browser_profile)
-
-        # 2) 始终创建新 tab（避免复用旧页面导致 ChatGPT 上下文污染）。
-        # ChatGPT occasionally lands on a blank "请稍候..." interstitial where
-        # reloads do not recover the composer. Retry only that class of failure
-        # with a fresh tab so normal script errors still surface immediately.
-        tab_port = cdp_port or (get_cdp_port_from_profile(browser_profile) if browser_profile else None)
-        max_attempts = max(1, int(os.environ.get("CHATGPT_QUERY_ATTEMPTS", "3")))
-        result = None
-        last_error = None
-        for query_attempt in range(1, max_attempts + 1):
-            print(f"DEBUG: 创建新 tab (query attempt {query_attempt}/{max_attempts})", file=sys.stderr)
-            page = open_new_tab(context, port=tab_port)
-
+        for i in range(n):
+            btn = loc.nth(i)
             try:
-                # 3-9) 执行查询
-                result = _execute_query(page, question, output_file, output_format)
-                last_error = None
+                if btn.is_visible() and btn.is_enabled():
+                    btn.click(timeout=10000)
+                    return sel
+            except Exception as exc:
+                log(f"点发送按钮失败 ({sel}): {exc}")
+    raise RuntimeError("找不到可点的发送按钮")
+
+
+def _wait_sent(page, timeout):
+    """等提交迹象：页面上出现提问 / 停止按钮 / 路径变成 /c/。"""
+    end = time.time() + timeout
+    while time.time() < end:
+        s = _state(page)
+        if not s.get("error") and (s.get("users") or s.get("stop") or "/c/" in (s.get("path") or "")):
+            return s
+        time.sleep(1)
+    return None
+
+
+def _submit(page, composer, question, wants):
+    """点发送；20s 内没有任何提交迹象、且输入框里还是本次提问，才用 Enter 兜底一次
+    （已经提交出去了就绝不再发，避免同一条发两次）。返回本 tab 的对话 id。"""
+    _dismiss_modal_beacon(page)
+    time.sleep(1)  # 给可能迟到的草稿恢复留出时间，下面再核对一次
+    got = _norm(_get_prompt_text(page))
+    if got not in wants:
+        log(f"提交前核对：输入框内容变了（{len(got)} 个字母数字，可能被恢复的草稿覆盖），重新输入")
+        _fill_exact(page, composer, question, wants)
+        time.sleep(1)
+        got = _norm(_get_prompt_text(page))
+        if got not in wants:
+            shot = _debug_screenshot(page, "chatgpt-composer-changed")
+            raise RuntimeError(f"提交前输入框内容与提问不一致，放弃本 tab; screenshot={shot}")
+
+    try:
+        used = _click_send(page)
+        log(f"已点发送 ({used})")
+    except Exception as exc:
+        log(f"点发送失败: {exc}")
+    s = _wait_sent(page, 20)
+    if s is None:
+        got = _norm(_get_prompt_text(page))
+        if got not in wants:
+            shot = _debug_screenshot(page, "chatgpt-submit-failed")
+            raise RuntimeError(f"提交未生效且输入框已不是本次提问（{len(got)} 个字母数字），不重发; screenshot={shot}")
+        log("20s 内没有提交迹象，输入框仍是本次提问，按 Enter 兜底一次")
+        try:
+            composer.focus()
+            page.keyboard.press("Enter")
+        except Exception as exc:
+            log(f"Enter 兜底异常: {exc}")
+        s = _wait_sent(page, 20)
+        if s is None:
+            shot = _debug_screenshot(page, "chatgpt-submit-failed")
+            raise RuntimeError(f"提交未生效: {_brief(_state(page))}; screenshot={shot}")
+
+    end = time.time() + 60
+    while time.time() < end:
+        s = _state(page)
+        conv = _conv_id(s.get("path"))
+        if conv:
+            log(f"提交成功: conversation={conv}")
+            return conv
+        time.sleep(1)
+    shot = _debug_screenshot(page, "chatgpt-no-conversation-id")
+    raise RuntimeError(f"已提交但 60s 内没拿到对话 id: {_brief(_state(page))}; screenshot={shot}")
+
+
+def _strip_bubble(text, tail=True):
+    text = re.sub(r"^\s*(You said:|你说[:：])\s*", "", text or "")
+    if tail:
+        text = re.sub(r"\s*(Show (more|less)|显示更多|显示更少|展开|收起)\s*$", "", text, flags=re.I)
+    return text
+
+
+def _bubble_matches(bubble, wants):
+    lens = []
+    variants = []
+    for key in ("inner", "content"):
+        for tail in (True, False):
+            n = _norm(_strip_bubble(bubble.get(key), tail))
+            if n in wants:
+                return True, "exact"
+            variants.append(n)
+        lens.append(len(variants[-2]))
+    # 容错：首尾各 30 个字母数字一致、长度相差不超过 10%（渲染时零星吞掉的个别字符）
+    for n in variants:
+        for w in wants:
+            if n and w and n[:30] == w[:30] and n[-30:] == w[-30:] and 0.9 <= len(n) / len(w) <= 1.05:
+                return True, "fuzzy"
+    return False, f"气泡 {lens} / 提问 {sorted(len(w) for w in wants)} 个字母数字"
+
+
+def _check_bubble(page, wants, timeout=30):
+    """页面里恰好一条提问，且就是本进程发的那条。"""
+    end = time.time() + timeout
+    last = ""
+    while True:
+        try:
+            bubbles = page.evaluate(BUBBLE_JS)
+        except Exception as exc:
+            bubbles, last = None, f"读取失败: {exc}"
+        if bubbles is not None:
+            if len(bubbles) > 1:
+                shot = _debug_screenshot(page, "chatgpt-multi-question")
+                raise RuntimeError(f"本 tab 里有 {len(bubbles)} 条提问，不是本进程的单条提问; screenshot={shot}")
+            if len(bubbles) == 1:
+                ok, how = _bubble_matches(bubbles[0], wants)
+                if ok:
+                    log(f"页面里的提问与本次提问一致（{how}）")
+                    return
+                last = how
+            else:
+                last = "页面上还没有提问气泡"
+        if time.time() > end:
+            break
+        time.sleep(1)
+    shot = _debug_screenshot(page, "chatgpt-question-mismatch")
+    raise RuntimeError(f"页面里的提问不是本进程发的那条（{last}）; screenshot={shot}")
+
+
+def _wait_response(page, conversation, max_wait):
+    """完成判定：回答块下出现整条回答的 Copy 按钮（或本次等待里先见过 in_progress 的回合状态变成 complete）
+    + 停止按钮连续两次不在 + 长度连续两次不变 + 回答区不是占位文字。
+    回合状态在占位阶段（回答区只有 "ChatGPT"）就可能已经是 complete（2026-11-22 实测），没见过 in_progress 的不算数。
+    停止按钮在（或回答区还是占位文字）但 600s 毫无变化、或停止按钮没了却 60s 没有完成标记，都判失败（交给上层开新 tab 重试）。"""
+    start = time.time()
+    prev_len, stable, last_change = -1, 0, start
+    err_streak, started, next_log = 0, False, 0
+    nostop, seen_progress = 0, False
+    while True:
+        elapsed = time.time() - start
+        if elapsed > max_wait:
+            shot = _debug_screenshot(page, "chatgpt-response-timeout")
+            raise TimeoutError(f"等待回答超过 {max_wait}s: {_brief(_state(page))}; screenshot={shot}")
+        time.sleep(2.5)
+        if page.is_closed():
+            raise RuntimeError("本进程的 tab 在等回答时被关掉了")
+        s = _state(page)
+        if s.get("error"):
+            err_streak += 1
+            log(f"读取回答状态异常 (连续 {err_streak} 次): {s['error']}")
+            if err_streak >= 6:
+                raise RuntimeError(f"连续 {err_streak} 次读不到本 tab 的页面状态（tab 被关 / 导航走 / 卡死）: {s['error']}")
+            continue
+        err_streak = 0
+        if _conv_id(s.get("path")) != conversation:
+            raise RuntimeError(f"本 tab 的对话变了（期望 {conversation}，实际 {s.get('path')}）")
+        now = time.time()
+        length = int(s.get("len") or 0)
+        if length != prev_len:
+            prev_len, stable, last_change = length, 0, now
+        else:
+            stable += 1
+        nostop = 0 if s.get("stop") else nostop + 1
+        if s.get("turnState") == "in_progress":
+            seen_progress = True
+        if not started:
+            if s.get("stop") or s.get("assistants"):
+                started = True
+                log(f"已开始回答 ({int(elapsed)}s)")
+            elif elapsed > 180:
+                shot = _debug_screenshot(page, "chatgpt-no-response")
+                raise RuntimeError(f"提交 180s 后仍没开始回答: {_brief(s)}; screenshot={shot}")
+            else:
+                continue
+        placeholder = length <= 60 and bool(PLACEHOLDER_RE.fullmatch(s.get("head") or ""))
+        done = s.get("asstCopy") or (seen_progress and s.get("turnState") == "complete")
+        if done and not placeholder and nostop >= 2 and length > 0 and stable >= 2:
+            log(f"回答完成 ({int(elapsed)}s, len={length}, copy={s.get('asstCopy')}, turn={s.get('turnState')!r})")
+            return
+        idle = now - last_change
+        if s.get("stop") or placeholder:
+            if idle > 600:
+                shot = _debug_screenshot(page, "chatgpt-response-stalled")
+                why = "停止按钮一直在" if s.get("stop") else "回答区一直只有占位文字"
+                raise RuntimeError(f"回答 {int(idle)}s 没有任何变化（{why}）: {_brief(s)}; screenshot={shot}")
+        elif idle > 60:
+            shot = _debug_screenshot(page, "chatgpt-response-broken")
+            raise RuntimeError(f"回答停止后 {int(idle)}s 没有完成标记（出错或被截断）: {_brief(s)}; screenshot={shot}")
+        if now >= next_log:
+            log(f"{int(elapsed)}s {_brief(s)} stable={stable}")
+            next_log = now + 30
+
+
+def _extract(page, wants, conversation):
+    """只读本 tab：对话 id 没变、恰好一条提问且是本进程发的，才取回答。"""
+    try:
+        page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
+    except Exception:
+        pass
+    s = _state(page)
+    if _conv_id(s.get("path")) != conversation:
+        raise RuntimeError(f"读回答前对话变了（期望 {conversation}，实际 {s.get('path')}）")
+    _check_bubble(page, wants, timeout=5)
+    a = page.evaluate(ANSWER_JS)
+    if a.get("users") != 1 or _conv_id(a.get("path")) != conversation:
+        raise RuntimeError(f"读回答时本 tab 状态不对（提问 {a.get('users')} 条，路径 {a.get('path')}）")
+    answer = "\n\n".join(t for t in (a.get("texts") or []) if t.strip()).strip()
+    if not answer:
+        raise RuntimeError("提取到的回答为空")
+    if PLACEHOLDER_RE.fullmatch(answer):
+        raise RuntimeError(f"提取到的只是占位文字，不是回答: {answer[:60]!r}")
+    if len(answer) < 300 and LIMIT_ANSWER_RE.match(answer) and not re.search(LIMIT_SOFT_RE, answer, re.I):
+        shot = _debug_screenshot(page, "chatgpt-usage-limit")
+        raise UsageLimitError(f"ChatGPT 账号额度已用完: {answer[:200]}; screenshot={shot}")
+    if len(answer) < 300 and ERROR_ANSWER_RE.match(answer):
+        shot = _debug_screenshot(page, "chatgpt-answer-error")
+        raise RuntimeError(f"ChatGPT 返回的是出错提示而不是回答: {answer[:200]}; screenshot={shot}")
+    return answer
+
+
+def _clear_draft(page):
+    """提交前就失败、要关掉的 tab：先清空输入框再关。ChatGPT 会把没发出去的草稿恢复进下一个新开的
+    chatgpt.com tab（别的进程的、用户自己的都会被恢复进去），不清就会串到别的 tab 里。"""
+    try:
+        if page is None or page.is_closed() or not _norm(_get_prompt_text(page)):
+            return
+        composer = page.locator('#prompt-textarea:visible, textarea[name="prompt-textarea"]:visible, '
+                                'div.ProseMirror[contenteditable="true"]:visible').first
+        if _clear_composer(page, composer):
+            time.sleep(1.5)  # 等 ChatGPT 把清空后的草稿状态存下来再关
+            log("提交前失败：已清空输入框里的草稿再关 tab")
+        else:
+            log("提交前失败：输入框里的草稿没清干净")
+    except Exception as exc:
+        log(f"清空草稿失败: {exc}")
+
+
+def _run_once(context, port, question, max_wait):
+    page, popups = None, []
+    wants = {_norm(question), _display_norm(question)} - {""}
+    try:
+        with cdp_input_lock(port):
+            page = open_new_tab(context, port=port)
+            _register_tab(page, port)
+            # 本 tab 自己弹出的新窗口也归本进程，结束时一起关
+            page.on("popup", lambda p: popups.append(p))
+            try:
+                _goto_chatgpt(page)
+                composer = _prepare_fresh(page)
+                time.sleep(1.5)  # 新 tab 的草稿恢复在输入框就绪后才发生，等它落定再清空
+                _check_logged_in(page)
+                check_own_tab(context, page)
+                _fill_exact(page, composer, question, wants)
+                check_own_tab(context, page)
+                conversation = _submit(page, composer, question, wants)
+            except Exception:
+                _clear_draft(page)  # 还在输入锁里清，不和别的进程抢输入
+                raise
+        # 提交后释放输入锁，下面只读本 tab
+        _check_bubble(page, wants, timeout=30)
+        _wait_response(page, conversation, max_wait)
+        check_own_tab(context, page)
+        answer = _extract(page, wants, conversation)
+        log(f"完成: len={len(answer)} conversation={conversation}")
+        return {"answer": answer, "question": question, "conversation": conversation}
+    except (UsageLimitError, NotLoggedInError):
+        raise
+    except Exception:
+        try:
+            alive = page is not None and not page.is_closed()
+        except Exception:
+            alive = False
+        if alive:
+            _scan_limit(page)  # 页面上有额度用完的提示就改判 usage_limit（不重试）
+        raise
+    finally:
+        # 只关本次打开的 tab（按 targetId）和它自己弹出的窗口，不动常驻 Chrome 里的其他页面
+        for pop in popups:
+            try:
+                pop.close()
+            except Exception as exc:
+                log(f"关闭本 tab 弹出的窗口失败: {exc}")
+        _close_tab(page)
+
+
+def query_chatgpt(question, output_file=None, output_format="json", browser_profile=None, cdp_port=None,
+                  attempts=3, max_wait=DEFAULT_MAX_WAIT):
+    """向 ChatGPT 提问并获取回答（CLI 入口）：连常驻 Chrome，每次尝试都开新 tab、用完就关，失败退避后重试。"""
+    question = question.replace("\r\n", "\n").replace("\r", "\n")
+    port = int(cdp_port) if cdp_port else get_cdp_port_from_profile(browser_profile)
+    _install_signal_handlers()
+    try:
+        _reap_orphan_tabs()
+    except Exception as exc:
+        log(f"补关遗留 tab 时出错（忽略）: {exc}")
+    playwright = None
+    try:
+        playwright, browser, context = connect_to_chrome(port=port)
+        result, last_error = None, None
+        for attempt in range(1, attempts + 1):
+            log(f"第 {attempt}/{attempts} 次查询（端口 {port}，进程 {os.getpid()}，提问 {len(question)} 字符）")
+            try:
+                result = _run_once(context, port, question, max_wait)
                 break
+            except (UsageLimitError, NotLoggedInError) as exc:
+                log(f"第 {attempt} 次失败（不重试）: {exc}")
+                raise
             except Exception as exc:
                 last_error = exc
-                if not _is_chatgpt_loading_error(exc) or query_attempt >= max_attempts:
-                    raise
-                print(
-                    f"DEBUG: ChatGPT loading/challenge on query attempt "
-                    f"{query_attempt}/{max_attempts}; retrying with fresh tab: {exc}",
-                    file=sys.stderr,
-                )
-                try:
-                    page.close()
-                except Exception:
-                    pass
-                time.sleep(8)
-
+                log(f"第 {attempt} 次失败: {exc}")
+                if attempt < attempts:
+                    wait = min(60, 5 * 2 ** (attempt - 1))
+                    log(f"{wait}s 后开新 tab 重试")
+                    time.sleep(wait)
         if result is None:
-            raise RuntimeError(f"query failed without result: {last_error}")
+            raise RuntimeError(f"{attempts} 次均失败: {last_error}")
 
-        # 10) 断开 Playwright 连接
-        print("DEBUG: 断开浏览器连接（保留标签页）", file=sys.stderr)
-        try:
-            playwright.stop()
-        except:
-            pass
+        if output_file:
+            path = Path(output_file)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if output_format in ("markdown", "md", "raw"):
+                path.write_text(result["answer"], encoding="utf-8")
+            else:
+                path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+            result["output"] = str(path)
+            log(f"已保存到 {path}")
 
-        # 11) 输出结果到 stdout
-        print(json.dumps(result, ensure_ascii=False))
-
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+    except UsageLimitError as e:
+        json_error(str(e), "usage_limit")
+    except NotLoggedInError as e:
+        json_error(str(e), "not_logged_in")
     except Exception as e:
-        print(f"DEBUG: 异常 - {e}", file=sys.stderr)
-        import traceback
+        log(f"异常 - {e}")
         traceback.print_exc(file=sys.stderr)
         json_error(str(e))
-
     finally:
-        pass
+        # 只断开 Playwright，不关常驻 Chrome
+        if playwright:
+            try:
+                playwright.stop()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
@@ -925,23 +1106,30 @@ if __name__ == "__main__":
     # 绕过 MAX_ARG_STRLEN 单参数 131072 字节上限：trends-daily-pipeline 后段时段
     # 累积 seen_keywords 后 additionalPrompt 可达 85K+，加 trendsData 总 prompt 128K+，
     # 作为命令行 argv 会触发 "Argument list too long"（2026-07-24 18点事故）
-    if len(sys.argv) >= 2 and sys.argv[1] != "-":
-        input_json = sys.argv[1]
-    else:
-        input_json = sys.stdin.read()
-    if not input_json.strip():
+    raw = sys.argv[1] if len(sys.argv) >= 2 and sys.argv[1] != "-" else sys.stdin.read()
+    if not raw.strip():
         json_error("question is required")
     try:
-        data = json.loads(input_json)
-        question = data.get("question", "")
-        output_file = data.get("output", "")
-        output_format = data.get("format", "json")
-        browser_profile = data.get("browser_profile", None)
-        cdp_port = data.get("cdp_port", None)
-    except:
+        data = json.loads(raw)
+    except Exception:
         json_error("invalid JSON input")
-
-    if not question:
+    if not isinstance(data, dict):
+        json_error("invalid JSON input")
+    question = data.get("question") or ""
+    if not isinstance(question, str) or not question.strip():
         json_error("question is required")
+    try:
+        attempts = int(data.get("attempts") or os.environ.get("CHATGPT_QUERY_ATTEMPTS") or 3)
+        max_wait = int(data.get("max_wait") or DEFAULT_MAX_WAIT)
+    except (TypeError, ValueError):
+        json_error("attempts / max_wait 必须是整数")
 
-    query_chatgpt(question, output_file if output_file else None, output_format, browser_profile, cdp_port)
+    query_chatgpt(
+        question,
+        output_file=data.get("output") or None,
+        output_format=data.get("format") or "json",
+        browser_profile=data.get("browser_profile"),
+        cdp_port=data.get("cdp_port"),
+        attempts=max(1, attempts),
+        max_wait=max(1, max_wait),
+    )

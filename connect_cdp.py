@@ -9,6 +9,12 @@ import time
 import os
 from pathlib import Path
 from urllib.parse import quote
+import os
+import sys
+import subprocess
+import platform
+
+
 
 
 def load_openclaw_config():
@@ -171,6 +177,28 @@ def get_websocket_url(port=9222):
         raise Exception(f"获取 WebSocket URL 失败: {e}")
 
 
+
+# CDP_PORT_TO_SERVICE = {
+#     9223: "openclaw-xuqu-chrome",
+#     9224: "openclaw-code-chrome",
+#     9225: "openclaw-code2-chrome",
+#     9226: "openclaw-code3-chrome",
+# }
+
+
+# def _restart_browser_service(port):
+#     """通过 systemd 重启对应端口的浏览器服务"""
+#     service = CDP_PORT_TO_SERVICE.get(port)
+#     if service:
+#         print(f"正在重启浏览器服务 {service}...", file=sys.stderr)
+#         os.system(f"XDG_RUNTIME_DIR=/run/user/0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus systemctl --user restart {service}")
+#     else:
+#         print(f"未找到端口 {port} 对应的 systemd 服务，跳过重启", file=sys.stderr)
+
+
+
+
+
 CDP_PORT_TO_SERVICE = {
     9223: "openclaw-xuqu-chrome",
     9224: "openclaw-code-chrome",
@@ -178,15 +206,84 @@ CDP_PORT_TO_SERVICE = {
     9226: "openclaw-code3-chrome",
 }
 
+# macOS 上 launchd 的 label 前缀，需与 plist 文件名保持一致
+LAUNCHD_LABEL_PREFIX = "com.openclaw."
+
+
+def _restart_linux(service):
+    """Linux: 通过 systemd --user 重启"""
+    uid = os.getuid()
+    env = os.environ.copy()
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
+    r = subprocess.run(
+        ["systemctl", "--user", "restart", service],
+        env=env, capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        print(f"重启失败: {r.stderr.strip()}", file=sys.stderr)
+    return r.returncode == 0
+
+
+def _restart_macos(service):
+    """macOS: 通过 launchd 重启"""
+    uid = os.getuid()
+    label = f"{LAUNCHD_LABEL_PREFIX}{service}"
+    plist = os.path.expanduser(f"~/Library/LaunchAgents/{label}.plist")
+    domain = f"gui/{uid}"
+    target = f"{domain}/{label}"
+
+    # 已加载的服务：kickstart -k 会先杀掉再重新拉起
+    r = subprocess.run(
+        ["launchctl", "kickstart", "-k", target],
+        capture_output=True, text=True,
+    )
+    if r.returncode == 0:
+        return True
+
+    # 未加载：用 plist 重新注册
+    if os.path.exists(plist):
+        subprocess.run(["launchctl", "bootout", target], capture_output=True)
+        r = subprocess.run(
+            ["launchctl", "bootstrap", domain, plist],
+            capture_output=True, text=True,
+        )
+        if r.returncode == 0:
+            return True
+
+    print(f"重启失败: {r.stderr.strip() or '未找到 ' + plist}", file=sys.stderr)
+    return False
+
+
+# def _restart_browser_service(port):
+#     """重启对应端口的浏览器服务（Linux: systemd / macOS: launchd）"""
+#     service = CDP_PORT_TO_SERVICE.get(port)
+#     if not service:
+#         print(f"未找到端口 {port} 对应的服务，跳过重启", file=sys.stderr)
+#         return False
+
+#     print(f"正在重启浏览器服务 {service}...", file=sys.stderr)
+#     if sys.platform == "darwin":
+#         return _restart_macos(service)
+#     return _restart_linux(service)
+
+
+
+IS_MACOS = platform.system() == "Darwin"
+
 
 def _restart_browser_service(port):
-    """通过 systemd 重启对应端口的浏览器服务"""
+    """重启对应端口的浏览器服务（Linux: systemd / macOS: launchd）"""
     service = CDP_PORT_TO_SERVICE.get(port)
-    if service:
-        print(f"正在重启浏览器服务 {service}...", file=sys.stderr)
-        os.system(f"XDG_RUNTIME_DIR=/run/user/0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus systemctl --user restart {service}")
-    else:
-        print(f"未找到端口 {port} 对应的 systemd 服务，跳过重启", file=sys.stderr)
+    if not service:
+        print(f"未找到端口 {port} 对应的服务，跳过重启", file=sys.stderr)
+        return False
+
+    print(f"正在重启浏览器服务 {service}...", file=sys.stderr)
+    if IS_MACOS:
+        return _restart_macos(service)
+    return _restart_linux(service)
+
 
 
 def connect_to_chrome(port=None, profile_name=None):
@@ -250,6 +347,39 @@ def connect_to_chrome(port=None, profile_name=None):
     return playwright, browser, context
 
 
+def _page_target_id(context, page):
+    """CDP targetId of a Playwright page ('' if it cannot be read, e.g. the page is closing)."""
+    try:
+        session = context.new_cdp_session(page)
+        try:
+            return session.send("Target.getTargetInfo")["targetInfo"]["targetId"]
+        finally:
+            session.detach()
+    except Exception:
+        return ""
+
+
+def _find_page_by_target_id(context, target_id, timeout_sec=20):
+    """Find the page whose targetId matches. Waits with context.wait_for_event (not time.sleep) so Playwright
+    keeps processing events and newly created tabs show up in context.pages."""
+    seen = set()
+    end = time.time() + timeout_sec
+    while time.time() < end:
+        for pg in list(context.pages):
+            if id(pg) in seen:
+                continue
+            tid = _page_target_id(context, pg)
+            if tid == target_id:
+                return pg
+            if tid:
+                seen.add(id(pg))
+        try:
+            context.wait_for_event("page", timeout=1000)
+        except Exception:
+            pass
+    return None
+
+
 def open_new_tab(context, url="about:blank", port=None):
     """
     在 CDP 模式下安全地打开新标签页。
@@ -309,25 +439,44 @@ def open_new_tab(context, url="about:blank", port=None):
             print(f"通过 CDP API(GET) 创建新标签: {new_tab_id[:8]}...", file=sys.stderr)
 
     try:
+        page = None
         try:
             with context.expect_page(timeout=15000) as page_info:
                 create_tab_via_cdp()
             page = page_info.value
         except Exception as e:
-            print(f"expect_page 未捕获新标签，回退轮询: {e}", file=sys.stderr)
-            create_tab_via_cdp()
-            page = None
+            print(f"expect_page 未捕获新标签: {e}", file=sys.stderr)
+            if not new_tab_id:  # 标签本身没建成才重建；建成了就按 targetId 找，避免多开一个
+                create_tab_via_cdp()
+        if new_tab_id:
+            # The first page event can belong to another process's tab when several processes share one
+            # Chrome (the event sat queued while this process waited for a lock). Match by CDP targetId.
+            if page is None or _page_target_id(context, page) != new_tab_id:
+                if page is not None:
+                    print(f"page 事件不是本进程的新标签 {new_tab_id[:8]}，按 targetId 重找", file=sys.stderr)
+                page = _find_page_by_target_id(context, new_tab_id)
+        else:
             for _ in range(30):
                 pages = context.pages
                 if len(pages) > original_count:
                     page = pages[-1]
                     break
                 time.sleep(0.5)
-            if page is None:
-                raise RuntimeError("new tab not visible in Playwright context")
+        if page is None:
+            raise RuntimeError(f"new tab {new_tab_id[:8]} not visible in Playwright context")
     except Exception as e:
         print(f"CDP API 创建标签失败，回退到 context.new_page(): {e}", file=sys.stderr)
-        return context.new_page()
+        if new_tab_id:  # 关掉找不到的那个孤儿标签
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", f"/json/close/{new_tab_id}")
+                conn.getresponse()
+                conn.close()
+            except Exception:
+                pass
+        page = context.new_page()
+        _claim_tab(context, page, port)
+        return page
 
     # 激活新标签
     if new_tab_id:
@@ -343,8 +492,112 @@ def open_new_tab(context, url="about:blank", port=None):
         page.bring_to_front(timeout=5000)
     except Exception:
         pass
-    print(f"使用新页面: {page.url[:50]}", file=sys.stderr)
+    _claim_tab(context, page, port, new_tab_id)
+    print(f"使用新页面: {page.url[:50]} (tab {page_owner_id(page)[:8]} 归进程 {os.getpid()})", file=sys.stderr)
     return page
+
+
+def _claim_tab(context, page, port, target_id=""):
+    """记下这个 tab 归本进程所有：之后读写、关闭都只认这个 targetId（check_own_tab / close_own_tab）。"""
+    try:
+        page._owner_target_id = target_id or _page_target_id(context, page)
+        page._owner_port = port
+    except Exception:
+        pass
+
+
+def page_owner_id(page):
+    return getattr(page, "_owner_target_id", "") or ""
+
+
+def check_own_tab(context, page):
+    """读写前核对：page 仍是本进程 open_new_tab 开的那个 tab（没被关掉、targetId 没变）。不是就报错。"""
+    want = page_owner_id(page)
+    if page.is_closed():
+        raise RuntimeError(f"本进程的 tab {want[:8]} 已被关闭")
+    if not want:
+        return
+    got = _page_target_id(context, page)
+    if got and got != want:
+        raise RuntimeError(f"tab 不是本进程开的那个（期望 {want[:8]}，实际 {got[:8]}）")
+
+
+def close_own_tab(page, retries=3):
+    """只关本进程 open_new_tab 开的那个 tab：先 page.close()，没关掉就按 targetId 走 CDP /json/close 兜底，
+    最多 retries 次。绝不按 URL / 序号去关别的 tab（常驻 Chrome 里别的进程、用户自己的标签都不动）。"""
+    if page is None:
+        return True
+    tid = page_owner_id(page)
+    port = getattr(page, "_owner_port", None)
+
+    def gone():
+        if not (tid and port):
+            return page.is_closed()
+        try:
+            c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            c.request("GET", "/json/list")
+            ids = {t.get("id") for t in json.loads(c.getresponse().read().decode())}
+            c.close()
+            return tid not in ids
+        except Exception:
+            return page.is_closed()
+
+    for attempt in range(1, retries + 1):
+        try:
+            page.close()
+        except Exception as exc:
+            print(f"关闭本进程 tab 第 {attempt} 次失败: {exc}", file=sys.stderr)
+        if not gone() and tid and port:
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", f"/json/close/{tid}")
+                c.getresponse()
+                c.close()
+            except Exception:
+                pass
+        time.sleep(0.5)
+        if gone():
+            return True
+        time.sleep(attempt)
+    print(f"本进程 tab {tid[:8]} 关了 {retries} 次仍在", file=sys.stderr)
+    return False
+
+
+_LOCK_DIR = Path(__file__).resolve().parent / "tmp"
+
+
+class cdp_input_lock:
+    """同一个 Chrome（按 CDP 端口区分）上所有网页脚本（DeepSeek / Grok / Gemini …）共用的跨进程锁：
+    同一时刻只有一个进程在"开页→输入→提交"，避免几个进程同时抢焦点、把字打进别人的 tab。提交后就释放，
+    等回答时各进程在自己的 tab 里并行。"""
+
+    def __init__(self, port, timeout_sec=900):
+        self.path = _LOCK_DIR / f"cdp-input-{port}.lock"
+        self.timeout_sec = timeout_sec
+        self.fh = None
+
+    def __enter__(self):
+        import fcntl
+        _LOCK_DIR.mkdir(parents=True, exist_ok=True)
+        self.fh = open(self.path, "w")
+        end = time.time() + self.timeout_sec
+        while True:
+            try:
+                fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.time() > end:
+                    self.fh.close()
+                    raise TimeoutError(f"等 {self.path.name} 输入锁超过 {self.timeout_sec}s")
+                time.sleep(1)
+
+    def __exit__(self, *exc):
+        import fcntl
+        try:
+            fcntl.flock(self.fh, fcntl.LOCK_UN)
+        finally:
+            self.fh.close()
+        return False
 
 
 def inject_cookies(context, cookies):
