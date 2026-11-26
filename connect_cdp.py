@@ -382,10 +382,13 @@ def _find_page_by_target_id(context, target_id, timeout_sec=20):
 
 def open_new_tab(context, url="about:blank", port=None):
     """
-    在 CDP 模式下安全地打开新标签页。
+    在 CDP 模式下安全地打开新标签页，静默开在后台，不切换用户正在看的标签。
 
     不使用 context.new_page()（会破坏 Chrome 网络栈），
-    而是通过 CDP HTTP API 创建标签，再用 Playwright attach。
+    而是通过 CDP 的 Target.createTarget(background=True) 创建标签，再用 Playwright attach。
+    /json/new 会把新标签切到前台，只在 createTarget 失败时兜底。
+    之后在这个标签里点击、输入、截图、evaluate 都不需要切到前台（2026-11-26 在 9222 上用哨兵标签实测），
+    所以这里不再 /json/activate、bring_to_front。
 
     Args:
         context: Playwright BrowserContext（connect_to_chrome 返回的）
@@ -420,6 +423,20 @@ def open_new_tab(context, url="about:blank", port=None):
 
     def create_tab_via_cdp():
         nonlocal new_tab_id
+        try:
+            cdp = context.browser.new_browser_cdp_session()
+            try:
+                new_tab_id = cdp.send("Target.createTarget", {"url": url, "background": True}).get("targetId", "")
+            finally:
+                try:
+                    cdp.detach()
+                except Exception:
+                    pass
+            if new_tab_id:
+                print(f"后台创建新标签: {new_tab_id[:8]}...", file=sys.stderr)
+                return
+        except Exception as e:
+            print(f"后台创建标签失败，改用 /json/new（会切到前台）: {e}", file=sys.stderr)
         try:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
             conn.request("PUT", f"/json/new?{encoded_url}")
@@ -478,20 +495,7 @@ def open_new_tab(context, url="about:blank", port=None):
         _claim_tab(context, page, port)
         return page
 
-    # 激活新标签
-    if new_tab_id:
-        try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conn.request("GET", f"/json/activate/{new_tab_id}")
-            conn.getresponse()
-            conn.close()
-        except Exception:
-            pass
-
-    try:
-        page.bring_to_front(timeout=5000)
-    except Exception:
-        pass
+    # 不激活、不 bring_to_front：标签留在后台静默操作
     _claim_tab(context, page, port, new_tab_id)
     print(f"使用新页面: {page.url[:50]} (tab {page_owner_id(page)[:8]} 归进程 {os.getpid()})", file=sys.stderr)
     return page

@@ -6,6 +6,9 @@ ChatGPT Query Tool - 通过常驻 Chrome（CDP）操作已登录的 chatgpt.com 
   {"question": "...", "cdp_port": 9222}
 可选字段：output（绝对路径）、format（json/markdown/raw，默认 json）、
   attempts（默认 3，也可用环境变量 CHATGPT_QUERY_ATTEMPTS）、max_wait（等回答的秒数，默认 2400）、
+  screenshot（PNG 路径：回答完成后、关 tab 前给本 tab 截一张自查图，滚到最后一条回答开头；截图失败不算查询失败）、
+  links（true 时回答里的链接按 Markdown [文字](地址) 保留，去掉 ChatGPT 加的 utm_source=chatgpt.com；
+    默认 false，只取页面上显示的文字，链接地址会丢）、
   browser_profile（旧版遗留，传了 cdp_port 时不用）
 
 并发：多个进程可同时调用。"开页→输入→提交"这一段用跨进程文件锁串行（同一个 Chrome 端口上
@@ -26,11 +29,14 @@ ChatGPT / Kimi / DeepSeek / Grok / Gemini 脚本共用一把锁，connect_cdp.cd
   旧版认的 "Copy message" 是提问气泡上的按钮，回答还在生成时就有，会把没写完的回答当成完成，已弃用。
 
 重试：每次失败都关掉本次的 tab，退避（5s、10s、20s…封顶 60s）后开新 tab 从头再来，共 attempts 次。
+人机验证：chatgpt.com 停在 Cloudflare 验证页（"Just a moment..."，30 秒没过或刷新 6 次没过）时不再重试 ChatGPT，
+  同一个问题改问 gemini-browser/query.py（同一 CDP 端口），成功结果多 "fallback": "gemini-browser"；Gemini 也失败才报错。
 
-成功 stdout（单行 JSON）: {"answer": ..., "question": ..., "conversation": ..., ["output"]}
+成功 stdout（单行 JSON）: {"answer": ..., "question": ..., "conversation": ..., ["output"], ["screenshot"]}
 失败 stdout: {"error": "真实原因"}，退出码 1。失败不产出任何替代内容，output 文件只在成功时写。
 账号额度用完（页面提示 reached our limit / too many requests 之类）时不重试，输出 {"error": ..., "code": "usage_limit"}；
 未登录时也不重试，输出 {"error": ..., "code": "not_logged_in"}。
+提问超过单条消息长度上限（红框 "The message you submitted was too long"）也不重试，输出 {"error": ..., "code": "message_too_long"}。
 """
 import sys
 import json
@@ -38,6 +44,7 @@ import time
 import os
 import re
 import signal
+import subprocess
 import http.client
 import traceback
 from pathlib import Path
@@ -110,15 +117,75 @@ STATE_JS = "() => {" + _JS_COMMON + r"""
   };
 }"""
 
-ANSWER_JS = "() => {" + _JS_COMMON + r"""
-  return {path: location.pathname, users: users.length, texts: assts.map(a => strip(a.innerText).trim())};
+# texts 始终是页面上显示的文字（innerText 不含链接地址），额度 / 出错判断都用它。
+# keepLinks=true 时另外返回 linked：回答里的链接按 Markdown [文字](地址) 读出来（get-dev-info 要拿 YouTube / 官网地址）。
+#   做法：在每个可见的站外 http(s) 链接前临时插一个 span（display 跟链接一样，换行和原来一致），里面写好
+#   [文字](地址)，链接本身临时 display:none，读完 innerText 立刻原样复原；都在同一个同步任务里，页面来不及重绘。
+#   地址去掉 ChatGPT 自己加的 utm_source=chatgpt.com，括号转成 %28 / %29，免得截断 Markdown 链接。
+ANSWER_JS = "(keepLinks) => {" + _JS_COMMON + r"""
+  const texts = assts.map(a => strip(a.innerText).trim());
+  if (!keepLinks) return {path: location.pathname, users: users.length, texts};
+  const clean = h => {
+    try {
+      const u = new URL(h, location.href);
+      if (!/^https?:$/.test(u.protocol) || u.origin === location.origin) return '';
+      return u.href.replace(/([?&])utm_source=chatgpt\.com(?=[&#]|$)&?/, (m, p) => m.endsWith('&') ? p : '')
+                   .replace(/\(/g, '%28').replace(/\)/g, '%29');
+    } catch (e) { return ''; }
+  };
+  const done = [];
+  let linked = null, links = 0, linkErr = '';
+  try {
+    for (const el of assts) for (const a of el.querySelectorAll('a[href]')) {
+      const href = clean(a.getAttribute('href'));
+      if (!href || !visible(a)) continue;
+      const t = (a.innerText || '').replace(/[\[\]]/g, '').replace(/\s+/g, ' ').trim();
+      const span = document.createElement('span');
+      span.style.setProperty('display', getComputedStyle(a).display, 'important');
+      span.style.setProperty('text-transform', 'none', 'important');
+      span.textContent = !t || clean(t) === href ? href : `[${t}](${href})`;
+      a.parentNode.insertBefore(span, a);
+      // 链接的 style 只用 setAttribute 改：用 a.style 改过再 removeAttribute，Chrome 会留下空的 style=""
+      const st = a.getAttribute('style');
+      done.push([a, span, st]);
+      a.setAttribute('style', (st ? st.replace(/;?\s*$/, '; ') : '') + 'display: none !important');
+      links++;
+    }
+    linked = assts.map(a => strip(a.innerText).trim());
+  } catch (e) {
+    linkErr = String((e && e.message) || e);
+  } finally {
+    for (const [a, span, st] of done.reverse()) {
+      span.remove();
+      if (st === null) a.removeAttribute('style'); else a.setAttribute('style', st);
+    }
+  }
+  return {path: location.pathname, users: users.length, texts, linked, links, linkErr};
 }"""
 
-BUBBLE_JS = "() => {" + _JS_COMMON + r"""
+# 长提问在气泡里默认是折叠的（实测 2026-11-22：只显示前约 1 万字 + "…" + 气泡里的 "Show more" 按钮，
+# innerText / textContent 也只有这一截；点开后按钮变成 "Show less"，气泡里才是完整提问）。
+_JS_MORE = r"""
+  const moreBtn = u => [...u.querySelectorAll('button')].find(x => {
+    const t = ((x.innerText || '').trim() || (x.getAttribute('aria-label') || '').trim());
+    return visible(x) && t.length < 20 && /^(show more|显示更多|查看更多|展开)/i.test(t);
+  });
+"""
+
+BUBBLE_JS = "() => {" + _JS_COMMON + _JS_MORE + r"""
   return users.map(u => {
     const b = u.querySelector('[data-user-message-bubble="true"]') || u;
-    return {inner: b.innerText || '', content: b.textContent || ''};
+    return {inner: b.innerText || '', content: b.textContent || '', more: !!moreBtn(u)};
   });
+}"""
+
+# 只在本 tab 恰好一条提问时，点开这条提问自己的 "Show more"（页面内 click，不发真实键鼠事件）
+EXPAND_JS = "() => {" + _JS_COMMON + _JS_MORE + r"""
+  if (users.length !== 1) return 'users=' + users.length;
+  const b = moreBtn(users[0]);
+  if (!b) return 'no-button';
+  b.click();
+  return 'clicked';
 }"""
 
 LOGIN_JS = r"""() => {
@@ -137,6 +204,9 @@ LIMIT_HARD_RE = (
     r"|已达到.{0,20}(上限|限额)|(次数|额度)已?用完|请求过多"
 )
 LIMIT_SOFT_RE = r"another model|other model|其他模型|切换.{0,6}模型"
+# 提问超过 ChatGPT 单条消息长度上限（Free 账号 124 KB 提示词实测：红框 "The message you submitted was too long"，
+# 不会生成对话 id）。重试没用，标 code=message_too_long，调用方可改用别的模型（如 gemini-browser）
+TOO_LONG_RE = r"message you submitted was too long|消息(过长|太长)"
 LIMIT_ANSWER_RE = re.compile(
     r"\s*(you['’]ve (reached|hit) (our|the|your) .{0,40}limit|too many requests in|已达到.{0,20}(上限|限额))", re.I)
 ERROR_ANSWER_RE = re.compile(
@@ -192,8 +262,49 @@ class UsageLimitError(RuntimeError):
     """ChatGPT 账号额度用完：重试没有意义，直接失败并在输出里标 code=usage_limit。"""
 
 
+class MessageTooLongError(RuntimeError):
+    """提问超过 ChatGPT 单条消息长度上限：重试没有意义，直接失败并在输出里标 code=message_too_long。"""
+
+
 class NotLoggedInError(RuntimeError):
     """常驻 Chrome 里的 ChatGPT 没登录：重试没有意义，直接失败并在输出里标 code=not_logged_in。"""
+
+
+class ChallengeError(RuntimeError):
+    """chatgpt.com 停在 Cloudflare 人机验证页（"Just a moment..."）：不再重试 ChatGPT，同一个问题改问 gemini-browser。"""
+
+
+GEMINI_QUERY = Path(__file__).resolve().parent.parent / "gemini-browser" / "query.py"
+
+
+def _ask_gemini_instead(question, port, max_wait, screenshot, reason, links=False):
+    """ChatGPT 被人机验证挡住时，把同一个问题交给 gemini-browser/query.py（同一个 CDP 端口）。
+    links=True 时用 Gemini 的 extract=text_links，链接同样按 Markdown [文字](地址) 保留。
+    成功返回与 ChatGPT 相同结构的结果（多 "fallback": "gemini-browser"）；Gemini 也失败就抛出两边的真实错误，不产出替代内容。"""
+    log(f"ChatGPT 被人机验证页挡住，改用 gemini-browser 提问：{str(reason)[:160]}")
+    payload = {"question": question, "cdp_port": port, "attempts": 3, "max_wait": max(600, int(max_wait)),
+               "extract": "text_links" if links else "text"}
+    if screenshot:
+        payload["screenshot"] = screenshot
+    try:
+        proc = subprocess.run([sys.executable, str(GEMINI_QUERY), "-"], input=json.dumps(payload, ensure_ascii=False),
+                              capture_output=True, text=True, timeout=payload["max_wait"] * 3 + 600)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"ChatGPT 被人机验证挡住（{reason}），改用 Gemini 也超时")
+    sys.stderr.write(proc.stderr)
+    lines = [l for l in proc.stdout.strip().splitlines() if l.strip()]
+    try:
+        g = json.loads(lines[-1]) if lines else {}
+    except Exception:
+        g = {}
+    if proc.returncode != 0 or not isinstance(g, dict) or not (g.get("answer") or "").strip():
+        raise RuntimeError(f"ChatGPT 被人机验证挡住（{reason}）；改用 Gemini 也失败：{g.get('error') or proc.stdout[-300:] or 'exit=' + str(proc.returncode)}")
+    result = {"answer": g["answer"], "question": question, "fallback": "gemini-browser"}
+    for k in ("model", "screenshot"):
+        if g.get(k):
+            result[k] = g[k]
+    log(f"Gemini 回答 {len(g['answer'])} 字符（fallback=gemini-browser）")
+    return result
 
 
 def json_error(msg, code=None):
@@ -392,8 +503,8 @@ def _wait_textarea_editable(page, timeout_ms=150000):
             if _is_chatgpt_loading_or_challenge(state):
                 if challenge_seen_at is None:
                     challenge_seen_at = time.time()
-                elif time.time() - challenge_seen_at >= 15:
-                    raise RuntimeError(f"ChatGPT loading/challenge screen blocks composer: {state}")
+                elif time.time() - challenge_seen_at >= 30:   # 后台标签过 Cloudflare 验证实测约 10 秒；30 秒还没过就转 Gemini（2026-11-26 copacity 卡在验证页）
+                    raise ChallengeError(f"ChatGPT loading/challenge screen blocks composer: {state}")
             else:
                 challenge_seen_at = None
 
@@ -418,7 +529,7 @@ def _wait_textarea_editable(page, timeout_ms=150000):
                 if editable:
                     return textarea
         except Exception as e:
-            if isinstance(e, RuntimeError) and str(e).startswith("ChatGPT loading/challenge screen blocks composer"):
+            if isinstance(e, ChallengeError):
                 raise
             last_error = str(e)
 
@@ -577,7 +688,7 @@ def _goto_chatgpt(page, timeout_ms=60000):
             log(f"reload while waiting for ChatGPT failed: {exc}")
         time.sleep(10)
 
-    raise RuntimeError(f"ChatGPT loading/challenge screen did not clear: {last_state}")
+    raise ChallengeError(f"ChatGPT loading/challenge screen did not clear: {last_state}")
 
 
 # ---------------------------------------------------------------------------
@@ -598,7 +709,15 @@ def _brief(s):
 
 
 def _scan_limit(page):
-    """失败路径上看一眼页面有没有"额度用完"的提示，有就转成 UsageLimitError（不再重试）。"""
+    """失败路径上看一眼页面有没有"消息太长"/"额度用完"的提示，有就转成 MessageTooLongError / UsageLimitError（不再重试）。"""
+    try:
+        t = page.evaluate(LIMIT_JS, {"hard": TOO_LONG_RE, "soft": "(?!)"})
+    except Exception as exc:
+        log(f"扫描消息过长提示失败: {exc}")
+        t = {}
+    if t.get("hits"):
+        shot = _debug_screenshot(page, "chatgpt-message-too-long")
+        raise MessageTooLongError(f"提问超过 ChatGPT 单条消息长度上限: {t['hits'][0]}; screenshot={shot}")
     try:
         r = page.evaluate(LIMIT_JS, {"hard": LIMIT_HARD_RE, "soft": LIMIT_SOFT_RE})
     except Exception as exc:
@@ -681,11 +800,8 @@ def _fill_exact(page, composer, question, wants):
     """把提问写进本 tab 的输入框，写完逐字核对（只比字母数字汉字）必须和提问一致，否则清空重写。
 
     ProseMirror 只认真实键盘输入（fill / DOM 写入只改视觉 DOM，提交的是空内容，2026-06-27 实测），
-    且新 tab 必须先带到前台、真实鼠标点一下输入框才接受键盘输入（2026-07-21 实测）。"""
-    try:
-        page.bring_to_front()
-    except Exception:
-        pass
+    且要真实鼠标点一下输入框才接受键盘输入（2026-07-21 实测）；不需要带到前台（2026-11-26 实测）。"""
+    # 不 bring_to_front：标签留在后台静默输入（Playwright 的焦点模拟让后台标签也收键盘输入，2026-11-26 实测）
     try:
         box = composer.bounding_box()
         if box:
@@ -858,9 +974,9 @@ def _bubble_matches(bubble, wants):
 
 
 def _check_bubble(page, wants, timeout=30):
-    """页面里恰好一条提问，且就是本进程发的那条。"""
+    """页面里恰好一条提问，且就是本进程发的那条。长提问在气泡里是折叠的：先点开这条提问的 Show more 再比。"""
     end = time.time() + timeout
-    last = ""
+    last, clicks = "", 0
     while True:
         try:
             bubbles = page.evaluate(BUBBLE_JS)
@@ -873,9 +989,19 @@ def _check_bubble(page, wants, timeout=30):
             if len(bubbles) == 1:
                 ok, how = _bubble_matches(bubbles[0], wants)
                 if ok:
-                    log(f"页面里的提问与本次提问一致（{how}）")
+                    log(f"页面里的提问与本次提问一致（{how}{'，点开 Show more 后' if clicks else ''}）")
                     return
-                last = how
+                folded = bool(bubbles[0].get("more"))
+                last = how + ("，气泡仍是折叠的" if folded else "")
+                if folded and clicks < 3:
+                    clicks += 1
+                    try:
+                        res = page.evaluate(EXPAND_JS)
+                    except Exception as exc:
+                        res = f"点击失败: {exc}"
+                    log(f"提问气泡是折叠的（{how}），点开这条提问的 Show more: {res}")
+                    time.sleep(1.5)
+                    continue  # 点开后马上重读（最多点 3 次，不会死循环）
             else:
                 last = "页面上还没有提问气泡"
         if time.time() > end:
@@ -949,8 +1075,8 @@ def _wait_response(page, conversation, max_wait):
             next_log = now + 30
 
 
-def _extract(page, wants, conversation):
-    """只读本 tab：对话 id 没变、恰好一条提问且是本进程发的，才取回答。"""
+def _extract(page, wants, conversation, links=False):
+    """只读本 tab：对话 id 没变、恰好一条提问且是本进程发的，才取回答。links=True 时回答里的链接按 Markdown 保留。"""
     try:
         page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
     except Exception:
@@ -959,7 +1085,7 @@ def _extract(page, wants, conversation):
     if _conv_id(s.get("path")) != conversation:
         raise RuntimeError(f"读回答前对话变了（期望 {conversation}，实际 {s.get('path')}）")
     _check_bubble(page, wants, timeout=5)
-    a = page.evaluate(ANSWER_JS)
+    a = page.evaluate(ANSWER_JS, bool(links))
     if a.get("users") != 1 or _conv_id(a.get("path")) != conversation:
         raise RuntimeError(f"读回答时本 tab 状态不对（提问 {a.get('users')} 条，路径 {a.get('path')}）")
     answer = "\n\n".join(t for t in (a.get("texts") or []) if t.strip()).strip()
@@ -973,6 +1099,12 @@ def _extract(page, wants, conversation):
     if len(answer) < 300 and ERROR_ANSWER_RE.match(answer):
         shot = _debug_screenshot(page, "chatgpt-answer-error")
         raise RuntimeError(f"ChatGPT 返回的是出错提示而不是回答: {answer[:200]}; screenshot={shot}")
+    if links:
+        linked = "\n\n".join(t for t in (a.get("linked") or []) if t.strip()).strip()
+        if linked and not a.get("linkErr"):
+            log(f"回答里的链接已按 Markdown [文字](地址) 保留: {a.get('links') or 0} 个")
+            return linked
+        log(f"保留链接失败，只取显示文字: {a.get('linkErr') or '带链接的回答为空'}")
     return answer
 
 
@@ -993,7 +1125,27 @@ def _clear_draft(page):
         log(f"清空草稿失败: {exc}")
 
 
-def _run_once(context, port, question, max_wait):
+def _answer_screenshot(page, path):
+    """回答完成后、关 tab 之前给本 tab 截自查图（先把最后一条回答滚到视口顶部）。截不到只记日志，返回空串。"""
+    try:
+        p = Path(path).expanduser().resolve()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        page.evaluate("() => {" + _JS_COMMON + r"""
+          const a = assts[assts.length - 1];
+          if (a) a.scrollIntoView({block: 'start'});
+        }""")
+        time.sleep(1)
+        page.screenshot(path=str(p), full_page=False, timeout=15000)
+        if p.stat().st_size > 0:
+            log(f"自查截图已保存（本 tab，回答完成后）: {p}")
+            return str(p)
+        log(f"自查截图是空文件: {p}")
+    except Exception as exc:
+        log(f"自查截图失败（不影响回答）: {exc}")
+    return ""
+
+
+def _run_once(context, port, question, max_wait, screenshot=None, links=False):
     page, popups = None, []
     wants = {_norm(question), _display_norm(question)} - {""}
     try:
@@ -1018,10 +1170,15 @@ def _run_once(context, port, question, max_wait):
         _check_bubble(page, wants, timeout=30)
         _wait_response(page, conversation, max_wait)
         check_own_tab(context, page)
-        answer = _extract(page, wants, conversation)
+        answer = _extract(page, wants, conversation, links)
         log(f"完成: len={len(answer)} conversation={conversation}")
-        return {"answer": answer, "question": question, "conversation": conversation}
-    except (UsageLimitError, NotLoggedInError):
+        result = {"answer": answer, "question": question, "conversation": conversation}
+        if screenshot:
+            shot = _answer_screenshot(page, screenshot)
+            if shot:
+                result["screenshot"] = shot
+        return result
+    except (UsageLimitError, NotLoggedInError, MessageTooLongError):
         raise
     except Exception:
         try:
@@ -1042,7 +1199,7 @@ def _run_once(context, port, question, max_wait):
 
 
 def query_chatgpt(question, output_file=None, output_format="json", browser_profile=None, cdp_port=None,
-                  attempts=3, max_wait=DEFAULT_MAX_WAIT):
+                  attempts=3, max_wait=DEFAULT_MAX_WAIT, screenshot=None, links=False):
     """向 ChatGPT 提问并获取回答（CLI 入口）：连常驻 Chrome，每次尝试都开新 tab、用完就关，失败退避后重试。"""
     question = question.replace("\r\n", "\n").replace("\r", "\n")
     port = int(cdp_port) if cdp_port else get_cdp_port_from_profile(browser_profile)
@@ -1058,11 +1215,15 @@ def query_chatgpt(question, output_file=None, output_format="json", browser_prof
         for attempt in range(1, attempts + 1):
             log(f"第 {attempt}/{attempts} 次查询（端口 {port}，进程 {os.getpid()}，提问 {len(question)} 字符）")
             try:
-                result = _run_once(context, port, question, max_wait)
+                result = _run_once(context, port, question, max_wait, screenshot, links)
                 break
-            except (UsageLimitError, NotLoggedInError) as exc:
+            except (UsageLimitError, NotLoggedInError, MessageTooLongError) as exc:
                 log(f"第 {attempt} 次失败（不重试）: {exc}")
                 raise
+            except ChallengeError as exc:
+                log(f"第 {attempt} 次失败（人机验证，不再重试 ChatGPT）: {exc}")
+                result = _ask_gemini_instead(question, port, max_wait, screenshot, exc, links)
+                break
             except Exception as exc:
                 last_error = exc
                 log(f"第 {attempt} 次失败: {exc}")
@@ -1088,6 +1249,8 @@ def query_chatgpt(question, output_file=None, output_format="json", browser_prof
         json_error(str(e), "usage_limit")
     except NotLoggedInError as e:
         json_error(str(e), "not_logged_in")
+    except MessageTooLongError as e:
+        json_error(str(e), "message_too_long")
     except Exception as e:
         log(f"异常 - {e}")
         traceback.print_exc(file=sys.stderr)
@@ -1123,6 +1286,14 @@ if __name__ == "__main__":
         max_wait = int(data.get("max_wait") or DEFAULT_MAX_WAIT)
     except (TypeError, ValueError):
         json_error("attempts / max_wait 必须是整数")
+    screenshot = data.get("screenshot") or None
+    if screenshot is not None and not isinstance(screenshot, str):
+        json_error("screenshot 必须是 PNG 文件路径字符串")
+    links = data.get("links")
+    if links is None:
+        links = False
+    elif not isinstance(links, bool):
+        json_error("links 必须是 true 或 false")
 
     query_chatgpt(
         question,
@@ -1132,4 +1303,6 @@ if __name__ == "__main__":
         cdp_port=data.get("cdp_port"),
         attempts=max(1, attempts),
         max_wait=max(1, max_wait),
+        screenshot=screenshot,
+        links=links,
     )

@@ -24,6 +24,7 @@ allowed-tools: Bash(chatgpt-browser:*)
 | `cdp_port` | 是 | 已登录 ChatGPT 的常驻 Chrome 的 CDP 调试端口 |
 | `attempts` | 否 | 总尝试次数，默认 3（也可用环境变量 `CHATGPT_QUERY_ATTEMPTS`）；每次失败都关掉本次的 tab，退避 5s / 10s / 20s…（封顶 60s）后开新 tab 重来 |
 | `max_wait` | 否 | 每次等回答的最长秒数，默认 2400 |
+| `links` | 否 | `true` 时回答里的链接按 Markdown `[文字](地址)` 保留（去掉 ChatGPT 自动加的 `utm_source=chatgpt.com`）；默认 `false`，只取页面上显示的文字，链接地址会丢 |
 
 `cdp_port` 是连接 Chrome 的字段，指定后直连该端口。源码里另有一个可选的 `browser_profile` 是旧版遗留回退，不在本能力输入内，传了也会被 `cdp_port` 覆盖，调用方一律用 `cdp_port`。
 
