@@ -503,7 +503,7 @@ def _wait_textarea_editable(page, timeout_ms=150000):
             if _is_chatgpt_loading_or_challenge(state):
                 if challenge_seen_at is None:
                     challenge_seen_at = time.time()
-                elif time.time() - challenge_seen_at >= 30:   # 后台标签过 Cloudflare 验证实测约 10 秒；30 秒还没过就转 Gemini（2026-11-26 copacity 卡在验证页）
+                elif time.time() - challenge_seen_at >= 90:   # 后台标签过 Cloudflare 验证实测 10～25 秒，30 秒会误判（2026-12-04 9225 实测 25 秒才过）；90 秒还没过就转 Gemini
                     raise ChallengeError(f"ChatGPT loading/challenge screen blocks composer: {state}")
             else:
                 challenge_seen_at = None
