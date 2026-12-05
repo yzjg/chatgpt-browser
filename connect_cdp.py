@@ -119,38 +119,6 @@ def get_cdp_port_from_profile(profile_name=None):
     return 9222
 
 
-def _cleanup_tabs_before_connect(port):
-    """连接前通过 CDP HTTP API 关闭可能导致卡死的残留标签页"""
-    try:
-        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        conn.request("GET", "/json/list")
-        resp = conn.getresponse()
-        tabs = json.loads(resp.read().decode())
-        conn.close()
-
-        closed = 0
-        for tab in tabs:
-            url = tab.get("url", "")
-            tab_type = tab.get("type", "")
-            # 保留 chrome:// 页面和 ChatGPT 页面，只清理其他残留标签
-            if tab_type == "page" and not url.startswith("chrome://") and not url.startswith("chrome-extension://") and "chatgpt.com" not in url:
-                tab_id = tab.get("id", "")
-                if tab_id:
-                    try:
-                        c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                        c.request("GET", f"/json/close/{tab_id}")
-                        c.getresponse()
-                        c.close()
-                        closed += 1
-                    except:
-                        pass
-        if closed:
-            print(f"已关闭 {closed} 个残留标签", file=sys.stderr)
-            time.sleep(1)
-    except Exception as e:
-        print(f"清理标签时出错（忽略）: {e}", file=sys.stderr)
-
-
 def get_websocket_url(port=9222):
     """
     手动获取 WebSocket URL
@@ -418,7 +386,6 @@ def open_new_tab(context, url="about:blank", port=None):
     # 优先通过 CDP HTTP API 创建新标签。
     # 不要先在当前页面执行 window.open：当前 renderer 一旦卡死，evaluate 会把调用方一起拖死。
     encoded_url = quote(url, safe=":/?#[]@!$&'()*+,;=%")
-    original_count = len(context.pages)
     new_tab_id = ""
 
     def create_tab_via_cdp():
@@ -473,12 +440,9 @@ def open_new_tab(context, url="about:blank", port=None):
                     print(f"page 事件不是本进程的新标签 {new_tab_id[:8]}，按 targetId 重找", file=sys.stderr)
                 page = _find_page_by_target_id(context, new_tab_id)
         else:
-            for _ in range(30):
-                pages = context.pages
-                if len(pages) > original_count:
-                    page = pages[-1]
-                    break
-                time.sleep(0.5)
+            # 没拿到 targetId 就认不出哪个是本进程的标签：page 事件或"最后一个页面"都可能是别的进程同时开的，
+            # 不能拿来用（2026-12-05 去掉按页面数量取 pages[-1]），改走下面 context.new_page() 自己开
+            raise RuntimeError("创建标签没拿到 targetId，无法确认是本进程的标签")
         if page is None:
             raise RuntimeError(f"new tab {new_tab_id[:8]} not visible in Playwright context")
     except Exception as e:
