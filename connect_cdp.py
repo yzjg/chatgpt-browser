@@ -456,22 +456,158 @@ def open_new_tab(context, url="about:blank", port=None):
             except Exception:
                 pass
         page = context.new_page()
-        _claim_tab(context, page, port)
+        _claim_tab(context, page, port, url=url)
         return page
 
     # 不激活、不 bring_to_front：标签留在后台静默操作
-    _claim_tab(context, page, port, new_tab_id)
+    _claim_tab(context, page, port, new_tab_id, url=url)
     print(f"使用新页面: {page.url[:50]} (tab {page_owner_id(page)[:8]} 归进程 {os.getpid()})", file=sys.stderr)
     return page
 
 
-def _claim_tab(context, page, port, target_id=""):
+def _claim_tab(context, page, port, target_id="", url=""):
     """记下这个 tab 归本进程所有：之后读写、关闭都只认这个 targetId（check_own_tab / close_own_tab）。"""
     try:
         page._owner_target_id = target_id or _page_target_id(context, page)
         page._owner_port = port
     except Exception:
         pass
+    _registry_add(page_owner_id(page), port, url)
+
+
+# ---------------------------------------------------------------------------
+# 补关机制（Gemini / 元宝 / 豆包 / Kimi / DeepSeek / Grok 等共用，2026-12-05 加）：
+#   open_new_tab 开的 tab 登记到 tmp/own-tabs/<targetId>.json（进程号、端口、打开时的站点）；
+#   被 SIGTERM / SIGHUP / Ctrl-C 打断时按 targetId 直接走 CDP HTTP 关掉本进程的 tab 再退出；
+#   被 kill -9 没来得及关的，下一个进程第一次开 tab 时补关——只关登记过的、原进程已不在、
+#   还停在登记站点（或 about:blank / 错误页）的那个 targetId，别的 tab 一概不动。
+# chatgpt-browser/query.py 自己有一套同样的登记（tmp/tabs/），它导入后把 TAB_REGISTRY_ENABLED 设成 False。
+# ---------------------------------------------------------------------------
+
+TAB_REGISTRY_ENABLED = True
+OWN_TAB_REG_DIR = Path(__file__).resolve().parent / "tmp" / "own-tabs"
+_OWN_ACTIVE = {}          # 本进程开着的 tab：targetId -> 端口
+_REGISTRY_READY = False   # 本进程是否已装好信号处理、补关过一次
+
+
+def _reg_http(port, path, timeout=5):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        c.request("GET", path)
+        return c.getresponse().read().decode("utf-8", "replace")
+    finally:
+        c.close()
+
+
+def _host_of(url):
+    try:
+        from urllib.parse import urlparse
+        return (urlparse(url or "").hostname or "").lower()
+    except Exception:
+        return ""
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except Exception:
+        return True   # 没权限等情况一律当它还活着，不动它的 tab
+
+
+def _registry_remove(tid):
+    _OWN_ACTIVE.pop(tid, None)
+    try:
+        (OWN_TAB_REG_DIR / f"{tid}.json").unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def _on_own_signal(signum, frame):
+    """被信号打断：不经过 Playwright（可能正卡在半截调用里），按 targetId 走 CDP HTTP 关本进程的 tab，然后按原信号退出。"""
+    for tid, port in list(_OWN_ACTIVE.items()):
+        try:
+            _reg_http(port, f"/json/close/{tid}", timeout=3)
+            _registry_remove(tid)
+            print(f"收到信号 {signum}，已关闭本进程的 tab {tid[:8]}", file=sys.stderr)
+        except Exception:
+            pass   # 没关掉就留着登记，下次补关
+    import signal as _signal
+    try:
+        _signal.signal(signum, _signal.SIG_DFL)
+        os.kill(os.getpid(), signum)
+    finally:
+        os._exit(128 + int(signum))
+
+
+def reap_orphan_tabs():
+    """补关原进程已不在的登记 tab（见上面说明）。"""
+    if not OWN_TAB_REG_DIR.is_dir():
+        return
+    lists = {}
+    for f in OWN_TAB_REG_DIR.glob("*.json"):
+        try:
+            info = json.loads(f.read_text())
+            pid, port, tid, host = int(info["pid"]), int(info["port"]), str(info["target_id"]), str(info.get("host") or "")
+        except Exception:
+            if time.time() - f.stat().st_mtime > 86400:
+                f.unlink(missing_ok=True)
+            continue
+        if pid == os.getpid() or _pid_alive(pid):
+            continue
+        try:
+            if port not in lists:
+                lists[port] = {t.get("id"): t for t in json.loads(_reg_http(port, "/json/list"))}
+        except Exception as exc:
+            print(f"补关检查读不到端口 {port} 的 tab 列表（下次再试）: {exc}", file=sys.stderr)
+            continue
+        tab = lists[port].get(tid)
+        if tab:
+            url = tab.get("url") or ""
+            if url.startswith(("about:blank", "chrome-error://")) or (host and _host_of(url) == host):
+                try:
+                    _reg_http(port, f"/json/close/{tid}")
+                    print(f"补关上次没关掉的 tab {tid[:8]}（原进程 {pid} 已不在）", file=sys.stderr)
+                except Exception as exc:
+                    print(f"补关 tab {tid[:8]} 失败（下次再试）: {exc}", file=sys.stderr)
+                    continue
+            # 网址已换成别的站点：可能被人接手了，不关，只删登记
+        f.unlink(missing_ok=True)
+
+
+def _registry_setup():
+    global _REGISTRY_READY
+    if _REGISTRY_READY or not TAB_REGISTRY_ENABLED:
+        return
+    _REGISTRY_READY = True
+    import signal as _signal
+    for sig in (_signal.SIGTERM, _signal.SIGHUP, _signal.SIGINT):
+        try:
+            if _signal.getsignal(sig) in (_signal.SIG_DFL, _signal.default_int_handler, None):
+                _signal.signal(sig, _on_own_signal)   # 调用方自己装了处理的不覆盖
+        except Exception:
+            pass   # 非主线程装不了，靠下次补关
+    try:
+        reap_orphan_tabs()
+    except Exception as exc:
+        print(f"补关遗留 tab 时出错（忽略）: {exc}", file=sys.stderr)
+
+
+def _registry_add(tid, port, url):
+    if not (TAB_REGISTRY_ENABLED and tid and port):
+        return
+    _registry_setup()
+    _OWN_ACTIVE[tid] = port
+    try:
+        OWN_TAB_REG_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = OWN_TAB_REG_DIR / f".{tid}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps({"pid": os.getpid(), "port": int(port), "target_id": tid,
+                                   "host": _host_of(url), "created": int(time.time())}))
+        tmp.replace(OWN_TAB_REG_DIR / f"{tid}.json")
+    except Exception as exc:
+        print(f"登记 tab 失败（不影响查询）: {exc}", file=sys.stderr)
 
 
 def page_owner_id(page):
@@ -525,9 +661,11 @@ def close_own_tab(page, retries=3):
                 pass
         time.sleep(0.5)
         if gone():
+            if tid:
+                _registry_remove(tid)
             return True
         time.sleep(attempt)
-    print(f"本进程 tab {tid[:8]} 关了 {retries} 次仍在", file=sys.stderr)
+    print(f"本进程 tab {tid[:8]} 关了 {retries} 次仍在（登记留着，下次运行补关）", file=sys.stderr)
     return False
 
 

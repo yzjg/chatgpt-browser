@@ -58,6 +58,8 @@ try:
 except ImportError:
     print(json.dumps({"error": "connect_cdp module not found"}))
     sys.exit(1)
+import connect_cdp as _connect_cdp
+_connect_cdp.TAB_REGISTRY_ENABLED = False   # 本脚本自己登记、补关 tab（tmp/tabs/），不用 connect_cdp 那套
 
 CHATGPT_URL = "https://chatgpt.com/"
 TMP_DIR = Path(__file__).resolve().parent / "tmp"
