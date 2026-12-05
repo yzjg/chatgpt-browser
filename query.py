@@ -275,14 +275,15 @@ class ChallengeError(RuntimeError):
 
 
 GEMINI_QUERY = Path(__file__).resolve().parent.parent / "gemini-browser" / "query.py"
+GEMINI_CDP_PORT = 9222   # Gemini 后备固定用 9222 浏览器（不跟 ChatGPT 端口走；用户 2026-12-05 指定）
 
 
 def _ask_gemini_instead(question, port, max_wait, screenshot, reason, links=False):
-    """ChatGPT 被人机验证挡住时，把同一个问题交给 gemini-browser/query.py（同一个 CDP 端口）。
+    """ChatGPT 被人机验证挡住时，把同一个问题交给 gemini-browser/query.py（固定 GEMINI_CDP_PORT=9222，port 参数不再使用）。
     links=True 时用 Gemini 的 extract=text_links，链接同样按 Markdown [文字](地址) 保留。
     成功返回与 ChatGPT 相同结构的结果（多 "fallback": "gemini-browser"）；Gemini 也失败就抛出两边的真实错误，不产出替代内容。"""
-    log(f"ChatGPT 被人机验证页挡住，改用 gemini-browser 提问：{str(reason)[:160]}")
-    payload = {"question": question, "cdp_port": port, "attempts": 3, "max_wait": max(600, int(max_wait)),
+    log(f"ChatGPT 被人机验证页挡住，改用 gemini-browser（CDP {GEMINI_CDP_PORT}）提问：{str(reason)[:160]}")
+    payload = {"question": question, "cdp_port": GEMINI_CDP_PORT, "attempts": 3, "max_wait": max(600, int(max_wait)),
                "extract": "text_links" if links else "text"}
     if screenshot:
         payload["screenshot"] = screenshot
