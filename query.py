@@ -536,6 +536,10 @@ def _wait_textarea_editable(page, timeout_ms=150000):
         time.sleep(1)
 
     state = _get_chatgpt_page_state(page)
+    # 调用方 timeout（60s）比上面的 90 秒验证阈值短，阈值永远到不了 → 一直按普通超时重试、从不转 Gemini
+    # （2026-12-05 dudetheftwars/wonderhop 停在 "Just a moment..." 重试 1 小时+）。超时时仍在验证页就按验证处理
+    if _is_chatgpt_loading_or_challenge(state):
+        raise ChallengeError(f"ChatGPT loading/challenge screen blocks composer for {timeout_ms}ms: {state}")
     raise TimeoutError(
         f"prompt input not editable within {timeout_ms}ms; "
         f"last_error={last_error}; page_state={state}"
