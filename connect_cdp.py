@@ -292,6 +292,11 @@ def connect_to_chrome(port=None, profile_name=None):
                 except Exception:
                     pass
                 playwright = None
+            # 卡死的 tab 会让 connect_over_cdp 一直等到超时，连接前先关掉（只查 HUNG_SWEEP_HOSTS 站点）
+            try:
+                sweep_hung_tabs(port)
+            except Exception as exc:
+                print(f"卡死 tab 检查出错（忽略）: {exc}", file=sys.stderr)
             playwright = sync_playwright().start()
             browser = playwright.chromium.connect_over_cdp(ws_url)
             break
@@ -667,6 +672,132 @@ def close_own_tab(page, retries=3):
         time.sleep(attempt)
     print(f"本进程 tab {tid[:8]} 关了 {retries} 次仍在（登记留着，下次运行补关）", file=sys.stderr)
     return False
+
+
+# ---------------------------------------------------------------------------
+# 卡死 tab 的检测与处理（Grok 用，2026-12-05 加）：
+#   某个 tab 的页面进程卡死（Runtime.evaluate 不回）时，connect_over_cdp 要挨个接管所有 tab，会被它拖到 30s 超时——
+#   同一端口上的所有脚本（ChatGPT、Gemini…）都连不上；本进程对它的 page.evaluate 也会一直等下去。
+#   1) sweep_hung_tabs：connect_to_chrome 连接前探一遍 HUNG_SWEEP_HOSTS 站点的 tab，连续两次不响应、
+#      且不是别的活进程登记在用的，按 targetId 关掉。别的站点、用户的其他 tab 一概不探不动；
+#   2) HangWatchdog：本进程自己的 tab 由后台线程定时探，连续 strikes 次不响应就按 targetId 关掉，
+#      主线程卡住的 Playwright 调用随之报错，调用方换新 tab 重试。
+# ---------------------------------------------------------------------------
+
+HUNG_SWEEP_HOSTS = {"grok.com"}
+
+
+def probe_tab(port, target_id, timeout=8):
+    """探 tab 的页面进程：timeout 秒内执行完 1+1 返回 True；超时（卡死）返回 False；
+    连不上 / 其他错误（tab 已关、库不支持等）返回 None——说不清就不当卡死处理。"""
+    try:
+        from websockets.sync.client import connect as _ws_connect
+        ws = _ws_connect(f"ws://127.0.0.1:{port}/devtools/page/{target_id}", open_timeout=timeout,
+                         close_timeout=2, max_size=None, proxy=None)
+    except TimeoutError:
+        return False
+    except Exception:
+        return None
+    try:
+        ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate",
+                            "params": {"expression": "1+1", "returnByValue": True}}))
+        end = time.time() + timeout
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return False
+            msg = json.loads(ws.recv(timeout=left))
+            if msg.get("id") == 1:
+                return msg.get("result", {}).get("result", {}).get("value") == 2 or None
+    except TimeoutError:
+        return False
+    except Exception:
+        return None
+    finally:
+        try:
+            ws.close()
+        except Exception:
+            pass
+
+
+def _registry_owner(tid):
+    try:
+        return int(json.loads((OWN_TAB_REG_DIR / f"{tid}.json").read_text())["pid"])
+    except Exception:
+        return 0
+
+
+def sweep_hung_tabs(port, hosts=None, timeout=8):
+    """关掉指定站点里卡死的 tab（见上面说明），返回关掉的 targetId 列表。"""
+    hosts = HUNG_SWEEP_HOSTS if hosts is None else hosts
+    if not hosts:
+        return []
+    try:
+        tabs = [t for t in json.loads(_reg_http(port, "/json/list"))
+                if t.get("type") == "page" and t.get("id") and _host_of(t.get("url")) in hosts]
+    except Exception as exc:
+        print(f"卡死检查读不到端口 {port} 的 tab 列表（跳过）: {exc}", file=sys.stderr)
+        return []
+    if not tabs:
+        return []
+
+    def is_hung(t):
+        pid = _registry_owner(t["id"])
+        if pid and pid != os.getpid() and _pid_alive(pid):
+            return False   # 别的活进程在用：由它自己的看门狗处理
+        return all(probe_tab(port, t["id"], timeout) is False for _ in range(2))
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(8, len(tabs))) as ex:
+        hung = [t for t, bad in zip(tabs, ex.map(is_hung, tabs)) if bad]
+    closed = []
+    for t in hung:
+        tid = t["id"]
+        try:
+            _reg_http(port, f"/json/close/{tid}")
+            (OWN_TAB_REG_DIR / f"{tid}.json").unlink(missing_ok=True)
+            closed.append(tid)
+            print(f"已关闭卡死的 tab {tid[:8]}（{_host_of(t.get('url'))}，连续两次 {timeout}s 不响应，"
+                  f"留着会拖死端口 {port} 上所有 CDP 连接）", file=sys.stderr)
+        except Exception as exc:
+            print(f"关闭卡死的 tab {tid[:8]} 失败: {exc}", file=sys.stderr)
+    return closed
+
+
+class HangWatchdog:
+    """后台线程盯着本进程的 tab（open_new_tab 认领的那个 targetId），卡死就关掉它，hung 置 True。
+    用法：dog = HangWatchdog(page) …… finally: dog.stop()"""
+
+    def __init__(self, page, interval=15, timeout=10, strikes=3):
+        import threading
+        self.tid = page_owner_id(page)
+        self.port = getattr(page, "_owner_port", None)
+        self.interval, self.timeout, self.strikes = interval, timeout, strikes
+        self.hung = False
+        self._stop = threading.Event()
+        if self.tid and self.port:
+            threading.Thread(target=self._run, name="tab-hang-watchdog", daemon=True).start()
+
+    def _run(self):
+        bad = 0
+        while not self._stop.wait(self.interval):
+            alive = probe_tab(self.port, self.tid, self.timeout)
+            if self._stop.is_set():
+                return
+            bad = bad + 1 if alive is False else 0
+            if bad < self.strikes:
+                continue
+            self.hung = True
+            print(f"本进程的 tab {self.tid[:8]} 连续 {bad} 次 {self.timeout}s 不响应，判定卡死，按 targetId 关掉",
+                  file=sys.stderr)
+            try:
+                _reg_http(self.port, f"/json/close/{self.tid}")
+            except Exception as exc:
+                print(f"关闭卡死的 tab {self.tid[:8]} 失败: {exc}", file=sys.stderr)
+            return
+
+    def stop(self):
+        self._stop.set()
 
 
 _LOCK_DIR = Path(__file__).resolve().parent / "tmp"
