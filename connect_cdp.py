@@ -675,7 +675,7 @@ def close_own_tab(page, retries=3):
 
 
 # ---------------------------------------------------------------------------
-# 卡死 tab 的检测与处理（Grok 用，2026-12-05 加）：
+# 卡死 tab 的检测与处理（Grok / Gemini / 元宝 / 豆包 / Kimi / DeepSeek 用，2026-12-05 加）：
 #   某个 tab 的页面进程卡死（Runtime.evaluate 不回）时，connect_over_cdp 要挨个接管所有 tab，会被它拖到 30s 超时——
 #   同一端口上的所有脚本（ChatGPT、Gemini…）都连不上；本进程对它的 page.evaluate 也会一直等下去。
 #   1) sweep_hung_tabs：connect_to_chrome 连接前探一遍 HUNG_SWEEP_HOSTS 站点的 tab，连续两次不响应、
@@ -684,7 +684,10 @@ def close_own_tab(page, retries=3):
 #      主线程卡住的 Playwright 调用随之报错，调用方换新 tab 重试。
 # ---------------------------------------------------------------------------
 
-HUNG_SWEEP_HOSTS = {"grok.com"}
+# 这些站点的 tab 由 open_new_tab 开、登记在 tmp/own-tabs（活进程在用的不动）。chatgpt.com 不在内：
+# ChatGPT 脚本用自己的登记（tmp/tabs/），这里看不出它的 tab 是否有活进程在用，避免误关
+HUNG_SWEEP_HOSTS = {"grok.com", "gemini.google.com", "yuanbao.tencent.com", "www.doubao.com",
+                    "www.kimi.com", "chat.deepseek.com"}
 
 
 def probe_tab(port, target_id, timeout=8):
